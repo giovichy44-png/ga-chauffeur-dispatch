@@ -1067,12 +1067,19 @@
         paymentMethodTypes: ['card']
       });
       const element = elements.create('expressCheckout', {
-        paymentMethods: {link: 'never', amazonPay: 'never', paypal: 'never', klarna: 'never'}
+        paymentMethods: {
+          applePay: 'always',
+          googlePay: 'never',
+          link: 'never',
+          amazonPay: 'never',
+          paypal: 'never',
+          klarna: 'never'
+        }
       });
       walletElement = element;
       element.on('ready', ({availablePaymentMethods}) => {
         if (walletElement === element) {
-          walletPanel.hidden = !(availablePaymentMethods?.applePay || availablePaymentMethods?.googlePay);
+          walletPanel.hidden = !availablePaymentMethods?.applePay;
         }
       });
       element.on('confirm', async event => {
