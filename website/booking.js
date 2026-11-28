@@ -1041,7 +1041,7 @@
     if(!c.enabled||!c.publishable_key)throw Error('Secure card payments are unavailable.');
     if(!window.Stripe)await new Promise((resolve,reject)=>{const script=document.createElement('script');script.src='https://js.stripe.com/v3/';script.onload=resolve;script.onerror=reject;document.head.append(script);});
     stripeClient=Stripe(c.publishable_key);
-    stripeCard=stripeClient.elements().create('card',{hidePostalCode:true});
+    stripeCard=stripeClient.elements().create('card',{hidePostalCode:true,disableLink:true});
     stripeCard.mount('#booking-secure-card');
   })();
   secureCardReady.catch(()=>{});
