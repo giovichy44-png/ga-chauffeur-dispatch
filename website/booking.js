@@ -1589,17 +1589,7 @@
     });
   }
   if (enquiryBtn) {
-    enquiryBtn.addEventListener('click', async () => {
-      const prefill = (enquiryQuestionInput?.value || '').trim();
-      openSideChatPopup();
-      const data = Object.fromEntries(new FormData(form));
-      const hasContact = Boolean((sideChatName?.value || data.name || '').trim() && (sideChatEmail?.value || data.email || '').includes('@'));
-      if (prefill || hasContact) {
-        await sendSideChatMessage(prefill);
-      } else {
-        setSideChatStatus('Enter your name and email above, then send your question to Dispatch.');
-      }
-    });
+    enquiryBtn.addEventListener('click', openSideChatPopup);
   }
 
   // Render Luxury Light On-Screen Confirmation Screen
