@@ -305,14 +305,31 @@ $('catalog').onchange = event => {
 };
 document.querySelectorAll('[data-view]').forEach(control => {
   control.onclick = () => {
+    returnToEditorAfterClientSave = false;
     show(control.dataset.view);
     if (control.dataset.view === 'settings') fill($('payment-settings'), state.payment_details || {});
   };
 });
+let returnToEditorAfterClientSave = false;
+$('edit-selected-client').onclick = () => {
+  const clientId = form.elements.client_id.value;
+  const client = state.invoice_clients.find(row => String(row.id) === String(clientId));
+  returnToEditorAfterClientSave = true;
+  show('clients');
+  if (client) fill($('client-form'), client);
+  else $('client-form').reset();
+};
 for (const type of ['client','item']) {
   const target = $(type + '-form');
-  submit(target, type, data => Object.fromEntries(data), () => {
+  submit(target, type, data => Object.fromEntries(data), result => {
     target.reset();
+    if (type === 'client' && returnToEditorAfterClientSave) {
+      returnToEditorAfterClientSave = false;
+      updateClientOptions(result && result.id ? result.id : form.elements.client_id.value);
+      show('editor');
+      notice('Client saved. Review the invoice and save to update the PDF.');
+      return;
+    }
     notice(type === 'client' ? 'Client saved.' : 'Item saved.');
   });
 }
@@ -373,7 +390,15 @@ $('client-import').onsubmit = async event => {
   } catch (error) { notice(error.message); }
   finally { event.submitter.disabled = false; }
 };
-load().catch(error => notice(error.message));
+load().then(() => {
+  const editId = new URLSearchParams(location.search).get('edit');
+  if (!editId) return;
+  const invoice = state.invoices.find(row => String(row.id) === String(editId));
+  if (invoice) {
+    editInvoice(invoice);
+    history.replaceState(null, '', '/invoices.html');
+  }
+}).catch(error => notice(error.message));
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/invoices-app-sw.js', {scope:'/invoices.html'}).catch(() => {});
