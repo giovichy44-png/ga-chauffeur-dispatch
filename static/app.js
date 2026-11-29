@@ -328,8 +328,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // Auto-refresh every 4 seconds
-  setInterval(loadData, 1800);
+  // Auto-refresh every 4 seconds while visible (SSE handles instant push updates)
+  setInterval(() => {
+    if (!document.hidden) loadData();
+  }, 4000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) {
     loadData();
     enableDispatchPush(document.getElementById('dispatch-phone-push'), true);
@@ -371,7 +373,10 @@ function switchTab(tabId) {
 }
 
 // Fetch all data from backend in a single fast request (/api/bootstrap)
+let loadDataInFlight = false;
 async function loadData() {
+  if (loadDataInFlight) return;
+  loadDataInFlight = true;
   try {
     const res = await fetch('/api/bootstrap');
     if (res.ok) {
@@ -412,6 +417,8 @@ async function loadData() {
     }
   } catch (err) {
     console.warn('Sync note:', err);
+  } finally {
+    loadDataInFlight = false;
   }
 }
 
@@ -700,6 +707,7 @@ function renderJobsList() {
 
           <div class="action-btn-group">
             <button class="btn btn-secondary" onclick="viewVoucher('${b.id}')">Voucher</button>
+            ${b.invoice_id ? `<button class="btn btn-secondary" onclick="openBookingInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;">Edit Invoice</button>` : ''}
             <button class="btn btn-secondary" onclick="requestTaxInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;" >Request tax invoice</button>
             ${b.payment_status === 'PRE_AUTHORIZED' ? `<button class="btn btn-secondary" onclick="captureBookingPayment('${b.id}', ${b.total_fare})" style="border-color: #4ade80; color: #4ade80; font-weight: 600;" title="Capture pre-authorised hold">💳 Capture £${parseFloat(b.total_fare).toFixed(2)}</button>` : ''}
             ${actionBtnHtml}
@@ -788,6 +796,7 @@ function runDispatchJobAction(bookingId, select) {
     delete: id => changeBookingArchive(id, "delete"),
     restore: id => changeBookingArchive(id, "restore"),
     email: sendBookingConfirmationEmail,
+    editInvoice: openBookingInvoice,
     invoice: requestTaxInvoice,
     voucher: viewVoucher,
     customerChat: id => openCustomerChat(App.bookings.find(b => b.id === id)?.confirmation_code),
@@ -911,6 +920,7 @@ function renderCdsDispatchTable(filtered) {
             <option value="duplicate">Duplicate booking</option>
             <option value="delete">Delete test booking</option>`}
             <option value="email">Send confirmation email</option>
+            ${b.invoice_id ? '<option value="editInvoice">Edit invoice</option>' : ''}
             <option value="invoice">Request tax invoice</option>
             <option value="voucher">View voucher</option>
             <option value="customerChat">Customer messages</option>
@@ -1003,6 +1013,7 @@ function renderCdsDispatchTable(filtered) {
                 <button type="button" class="excel-act-btn" onclick="sendBookingConfirmationEmail('${b.id}')">✉️ Send Confirmation</button>
                 <button type="button" class="excel-act-btn" onclick="viewVoucher('${b.id}')">Voucher</button>
                 <button type="button" class="excel-act-btn" onclick="openBookingLog('${b.id}')">Booking log</button>
+                ${b.invoice_id ? `<button type="button" class="excel-act-btn gold" onclick="openBookingInvoice('${b.id}')">🧾 Edit Invoice</button>` : ''}
                 <button type="button" class="excel-act-btn" onclick="requestTaxInvoice('${b.id}')">Request tax invoice</button>
                 ${b.payment_status === 'PRE_AUTHORIZED' ? `<button type="button" class="excel-act-btn" style="border-color:#4ade80;color:#4ade80;" onclick="captureBookingPayment('${b.id}', ${b.total_fare || b.fare_amount})">💳 Capture £${fareVal}</button>` : ''}
               </div>
@@ -2011,8 +2022,10 @@ function initForm() {
       autoDetectServiceType();
       journeySpec();
       ++previewRequest;
-      document.getElementById('calc-fare-total').textContent = '—';
-      document.getElementById('calc-fare-sub').textContent = '';
+      if (!document.getElementById('f-manual-price-enabled')?.checked) {
+        document.getElementById('calc-fare-total').textContent = '—';
+        document.getElementById('calc-fare-sub').textContent = '';
+      }
       clearTimeout(previewTimer);
       previewTimer = setTimeout(updatePricePreview, 350);
 
@@ -2134,8 +2147,56 @@ function initForm() {
       hours: duration === 'open' ? '0' : duration, stops: JSON.stringify(intakeStops.values())};
   }
 
+  const manualPriceToggle = document.getElementById('f-manual-price-enabled');
+  const manualPriceWrap = document.getElementById('wrap-manual-price');
+  const manualPriceInput = document.getElementById('f-manual-price');
+  const manualPriceBreakdown = document.getElementById('manual-price-breakdown');
+  const openInvoiceAfter = document.getElementById('f-open-invoice-after');
+
+  function parseManualPricing() {
+    if (!manualPriceToggle || !manualPriceToggle.checked) return null;
+    const raw = (manualPriceInput ? manualPriceInput.value : '').trim();
+    const num = Number(raw);
+    if (!raw || !Number.isFinite(num) || num <= 0 || num > 1000000) {
+      return { valid: false };
+    }
+    const netPence = Math.round(num * 100);
+    const vatPence = Math.round(netPence * 20 / 100);
+    const totalPence = netPence + vatPence;
+    return {
+      valid: true,
+      net: (netPence / 100).toFixed(2),
+      vat: (vatPence / 100).toFixed(2),
+      total: (totalPence / 100).toFixed(2)
+    };
+  }
+
+  function syncManualPriceUi() {
+    const enabled = Boolean(manualPriceToggle && manualPriceToggle.checked);
+    if (manualPriceWrap) manualPriceWrap.style.display = enabled ? 'block' : 'none';
+    if (manualPriceInput) manualPriceInput.required = enabled;
+    updatePricePreview();
+  }
+
+  if (manualPriceToggle) {
+    manualPriceToggle.addEventListener('change', () => {
+      syncManualPriceUi();
+      if (manualPriceToggle.checked && manualPriceInput) manualPriceInput.focus();
+    });
+  }
+  if (manualPriceInput) {
+    manualPriceInput.addEventListener('input', updatePricePreview);
+  }
+
   form.addEventListener('duplicate-booking', ({detail: booking}) => {
     form.reset();
+    if (manualPriceToggle) manualPriceToggle.checked = false;
+    if (manualPriceWrap) manualPriceWrap.style.display = 'none';
+    if (manualPriceInput) {
+      manualPriceInput.value = '';
+      manualPriceInput.required = false;
+    }
+    if (openInvoiceAfter) openInvoiceAfter.checked = false;
     const fields = {name:'customer_name', title:'customer_title', phone:'customer_phone', email:'customer_email',
       pickup:'pickup_address', dropoff:'dropoff_address', vehicle:'vehicle_class', flight:'flight_number',
       passengers:'passenger_count', 'large-cases':'large_cases', 'medium-cases':'medium_cases',
@@ -2167,6 +2228,20 @@ function initForm() {
     const total = document.getElementById('calc-fare-total');
     const sub = document.getElementById('calc-fare-sub');
     const title = document.getElementById('fare-service-title');
+    const manual = parseManualPricing();
+    if (manual) {
+      title.textContent = 'MANUAL PRICE · ' + spec.service;
+      if (!manual.valid) {
+        total.textContent = 'Enter price';
+        sub.textContent = 'Enter net price before 20% VAT below';
+        if (manualPriceBreakdown) manualPriceBreakdown.textContent = 'Enter the net price before 20% VAT.';
+      } else {
+        total.textContent = `£${manual.total}`;
+        sub.textContent = `Manual £${manual.net} + £${manual.vat} VAT (20%)`;
+        if (manualPriceBreakdown) manualPriceBreakdown.textContent = `VAT (20%): £${manual.vat} · Total: £${manual.total}`;
+      }
+      return;
+    }
     total.textContent = '—';
     sub.textContent = '';
     title.textContent = spec.service;
@@ -2209,6 +2284,20 @@ function initForm() {
         if (vSelect) vSelect.focus();
         return;
       }
+      const sendConfirmation = document.getElementById('f-send-confirmation').checked;
+      const emailInput = document.getElementById('f-email');
+      const emailValue = emailInput ? emailInput.value.trim() : '';
+      if (sendConfirmation && !emailValue) {
+        alert('Please enter a customer email address to email the booking confirmation.');
+        if (emailInput) emailInput.focus();
+        return;
+      }
+      const manual = parseManualPricing();
+      if (manual && !manual.valid) {
+        alert('Please enter a valid manual price before VAT (greater than £0.00).');
+        if (manualPriceInput) manualPriceInput.focus();
+        return;
+      }
       const submitBtn = document.getElementById('btn-submit-booking');
       submitBtn.disabled = true;
       submitBtn.textContent = 'Creating booking…';
@@ -2217,7 +2306,7 @@ function initForm() {
         customer_name: document.getElementById('f-name').value,
         customer_title: document.getElementById('f-title').value,
         customer_phone: document.getElementById('f-phone').value,
-        customer_email: document.getElementById('f-email').value,
+        customer_email: emailValue,
         service_type: journeySpec().service,
         hours_booked: Number(journeySpec().hours),
         stops: intakeStops.values(),
@@ -2234,20 +2323,33 @@ function initForm() {
         hand_luggage: parseInt(handLug ? handLug.value : 0),
         special_requests: document.getElementById('f-notes').value || '',
         test_no_charge: document.getElementById('f-test-no-charge') ? document.getElementById('f-test-no-charge').checked : false,
-        send_confirmation: document.getElementById('f-send-confirmation').checked,
+        send_confirmation: sendConfirmation,
         corporate_invoice_name: document.getElementById('f-corporate-invoice-name').value.trim(),
         source: 'DISPATCH_PORTAL'
       };
+      if (manual) {
+        payload.manual_price_enabled = true;
+        payload.manual_net_fare = manual.net;
+      }
 
       try {
-        const config=await fetch('/api/forms-config').then(r=>r.json());
-        if(config.server_quotes){
-          const spec={pickup:payload.pickup_address,dropoff:payload.dropoff_address,vehicle:payload.vehicle_class,service:payload.service_type,hours:payload.hours_booked,stops:JSON.stringify(payload.stops)};
-          const qr=await fetch('/api/route-quote?'+new URLSearchParams(spec));const q=await qr.json();
-          if(!qr.ok)throw Error(q.error||'Unable to verify route.');
-          if(!confirm(payload.service_type.startsWith('Open hours') ? 'Create this open-hours booking with billing after the journey?' : 'Verified journey total: £'+q.total_fare.toFixed(2)+'. Create this booking?')){submitBtn.disabled=false;submitBtn.textContent='Create booking ↗';return;}
-          payload.quote_token=q.quote_token;
+        if (manual) {
+          if (!confirm(`Manual price: £${manual.net} before VAT + £${manual.vat} VAT (20%) = £${manual.total} total. Create this booking and draft invoice?`)) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = 'Create booking ↗';
+            return;
+          }
+        } else {
+          const config=await fetch('/api/forms-config').then(r=>r.json());
+          if(config.server_quotes){
+            const spec={pickup:payload.pickup_address,dropoff:payload.dropoff_address,vehicle:payload.vehicle_class,service:payload.service_type,hours:payload.hours_booked,stops:JSON.stringify(payload.stops)};
+            const qr=await fetch('/api/route-quote?'+new URLSearchParams(spec));const q=await qr.json();
+            if(!qr.ok)throw Error(q.error||'Unable to verify route.');
+            if(!confirm(payload.service_type.startsWith('Open hours') ? 'Create this open-hours booking with billing after the journey?' : 'Verified journey total: £'+q.total_fare.toFixed(2)+'. Create this booking?')){submitBtn.disabled=false;submitBtn.textContent='Create booking ↗';return;}
+            payload.quote_token=q.quote_token;
+          }
         }
+        const shouldOpenInvoice = Boolean(openInvoiceAfter && openInvoiceAfter.checked);
         const res = await fetch('/api/bookings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2258,11 +2360,23 @@ function initForm() {
           const delivery = payload.send_confirmation
             ? (data.booking.confirmation_sent ? ' Confirmation sent.' : ' Confirmation could not be sent.')
             : ' No confirmation sent.';
-          showToast(`Job ${data.booking.confirmation_code} created.${delivery}`);
+          const invoiceLabel = data.booking.invoice_number ? ` Draft invoice ${data.booking.invoice_number} created.` : '';
           form.reset();
+          if (manualPriceToggle) manualPriceToggle.checked = false;
+          if (manualPriceWrap) manualPriceWrap.style.display = 'none';
+          if (manualPriceInput) {
+            manualPriceInput.value = '';
+            manualPriceInput.required = false;
+          }
+          if (openInvoiceAfter) openInvoiceAfter.checked = false;
           intakeStops.set([]);
           submitBtn.disabled = false;
           submitBtn.textContent = 'Create booking ↗';
+          if (shouldOpenInvoice && data.booking.invoice_id) {
+            window.location.href = `/invoices.html?edit=${encodeURIComponent(data.booking.invoice_id)}`;
+            return;
+          }
+          showToast(`Job ${data.booking.confirmation_code} created.${invoiceLabel}${delivery}`);
           switchTab('jobs');
           loadData();
         } else {
@@ -2278,6 +2392,15 @@ function initForm() {
     });
   }
 }
+
+window.openBookingInvoice = function(bookingId) {
+  const b = App.bookings.find(x => x.id === bookingId);
+  if (b && b.invoice_id) {
+    window.location.href = `/invoices.html?edit=${encodeURIComponent(b.invoice_id)}`;
+    return;
+  }
+  window.location.href = '/invoices.html';
+};
 
 // Global Suggestion Applier
 window.applySuggestion = function(field, text) {

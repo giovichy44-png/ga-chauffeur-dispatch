@@ -16,8 +16,9 @@ from datetime import datetime, timedelta
 DB_FILE = os.environ.get("DISPATCH_DB_FILE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "dispatch.db")
 
 def get_connection():
-    conn = sqlite3.connect(DB_FILE)
+    conn = sqlite3.connect(DB_FILE, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
     return conn
 
 def assign_missing_call_signs(conn):
@@ -39,6 +40,8 @@ def assign_missing_call_signs(conn):
 
 def init_db():
     conn = get_connection()
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
     cursor = conn.cursor()
 
     # Chauffeurs & Vehicles Table (3 Exclusive Vehicles + Verified Chauffeur Credentials)

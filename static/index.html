@@ -264,8 +264,8 @@
             </div>
 
             <div class="field">
-              <label>Customer Email Address (for instant confirmation) *</label>
-              <input type="email" id="f-email" required placeholder="client@company.co.uk">
+              <label>Customer Email Address (required only if emailing confirmation)</label>
+              <input type="email" id="f-email" placeholder="client@company.co.uk">
             </div>
 
             <!-- Route with Autocomplete Dropdown & Postcode Lookup -->
@@ -408,15 +408,32 @@
               <div style="display: flex; justify-content: space-between; align-items: center;">
                 <div>
                   <span class="fare-label" id="fare-service-title">HEATHROW / LONDON CITY AIRPORT TRANSFER</span>
-                  <div class="fare-note">Includes 45m complimentary flight wait time &amp; in-vehicle amenities</div>
+                  <div class="fare-note" id="fare-service-note">Includes 45m complimentary flight wait time &amp; in-vehicle amenities</div>
                 </div>
                 <div style="text-align: right;">
                   <div class="fare-price" id="calc-fare-total">£198.00</div>
                   <div style="font-size: 12px; color: var(--text-muted);" id="calc-fare-sub">£165.00 + £33.00 VAT (20%)</div>
                 </div>
               </div>
+              <div style="border-top: 1px solid var(--border); padding-top: 10px;">
+                <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+                  <input type="checkbox" id="f-manual-price-enabled" style="width: 16px; height: 16px; accent-color: #c9b894;">
+                  <span><strong>Set manual price (before VAT)</strong></span>
+                </label>
+                <div id="wrap-manual-price" style="display: none; margin-top: 10px;">
+                  <div class="form-group-grid two-col" style="gap: 10px; align-items: end;">
+                    <div class="field" style="margin: 0;">
+                      <label for="f-manual-price">Manual Price Before VAT (£) *</label>
+                      <input type="number" id="f-manual-price" min="0.01" max="1000000" step="0.01" placeholder="e.g. 165.00" inputmode="decimal">
+                    </div>
+                    <div style="font-size: 12px; color: var(--gold-accent); padding-bottom: 8px;" id="manual-price-breakdown">
+                      Enter the net price before 20% VAT.
+                    </div>
+                  </div>
+                </div>
+              </div>
               <div style="border-top: 1px solid var(--border); padding-top: 8px; font-size: 11px; color: var(--text-muted); line-height: 1.5;">
-                ⚠️ <strong>Additional Charges:</strong> Parking, airport drop-off, and £18 London Congestion Charge are extra where applicable. Final journey fee will be calculated at the end of the journey.
+                ⚠️ <strong>Additional Charges:</strong> Parking, airport drop-off, and £18 London Congestion Charge are extra where applicable. A draft invoice is created automatically so you can edit client and billing details.
               </div>
               <label style="display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; font-size: 12px; color: #edf0ea; cursor: pointer;">
                 <input type="checkbox" id="f-test-no-charge" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
@@ -430,6 +447,7 @@
               <small>Adds the job to the matching corporate draft for the pickup month.</small>
             </div>
             <label><input type="checkbox" id="f-send-confirmation"> Email booking confirmation</label>
+            <label><input type="checkbox" id="f-open-invoice-after"> Open draft invoice after creating (to edit client &amp; details)</label>
             <button type="submit" class="btn btn-gold btn-block" id="btn-submit-booking">
               Create booking ↗
             </button>
@@ -868,6 +886,6 @@
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
-  <script src="app.js?v=dispatch-split-chat-1"></script>
+  <script src="app.js?v=dispatch-manual-price-2"></script>
 </body>
 </html>
