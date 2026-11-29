@@ -78,3 +78,119 @@ class DispatchBookingChanges(unittest.TestCase):
             status, _ = server.cancel_stripe_booking_payment("pi_test")
         self.assertEqual(status, "HOLD_RELEASED")
         self.assertEqual(stripe.call_args.args, ("payment_intents/pi_test/cancel",))
+
+    def test_dispatch_manual_price_before_vat_creates_editable_draft_invoice(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(db, "DB_FILE", str(Path(folder) / "test.db")), \
+             patch.dict(os.environ, {"SERVER_QUOTES_ENABLED": "1", "GOOGLE_MAPS_SERVER_KEY": "test-only", "QUOTE_SIGNING_SECRET": "s" * 40}), \
+             patch.object(server, "check_auth", return_value=True), \
+             patch.object(server, "send_smtp_email") as send, patch.object(server, "broadcast_event"):
+            db.init_db()
+            handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_create_booking"))
+            handler = handler_cls.__new__(handler_cls)
+            handler.headers = {}
+            handler.send_customer_confirmation = Mock(return_value=(True, "Sent."))
+            handler.send_json = Mock()
+
+            payload = {
+                "source": "DISPATCH_PORTAL",
+                "customer_name": "Manual Price Guest",
+                "customer_email": "",
+                "pickup_address": "10 Downing Street, London",
+                "dropoff_address": "Heathrow Airport Terminal 5",
+                "pickup_datetime": "2026-12-15 09:30",
+                "vehicle_class": "mercedes_s_class",
+                "manual_price_enabled": True,
+                "manual_net_fare": "250.50",
+            }
+            handler.handle_create_booking(dict(payload))
+            body, status = handler.send_json.call_args.args
+            self.assertEqual(status, 201)
+            booking = body["booking"]
+            self.assertEqual(booking["net_fare"], 250.50)
+            self.assertEqual(booking["vat_amount"], 50.10)
+            self.assertEqual(booking["total_fare"], 300.60)
+            self.assertTrue(booking["manual_price"])
+            self.assertTrue(booking["invoice_id"])
+            self.assertEqual(booking["invoice_number"], dispatch_invoices.number(booking["invoice_id"]))
+            send.assert_not_called()
+
+            with db.get_connection() as conn:
+                inv = conn.execute("SELECT * FROM invoices WHERE id=?", (booking["invoice_id"],)).fetchone()
+                self.assertEqual(inv["booking_id"], booking["id"])
+                self.assertEqual(inv["delivery"], "draft")
+                self.assertEqual(inv["subtotal_pence"], 25050)
+                self.assertEqual(inv["vat_percent"], "20")
+                self.assertEqual(inv["vat_pence"], 5010)
+                self.assertEqual(inv["total_pence"], 30060)
+
+                # Edit client and billing details on the auto-created invoice
+                new_client_id = dispatch_invoices.save_client(conn, {
+                    "name": "Acme Executive Travel Ltd",
+                    "email": "accounts@acme.example",
+                    "address": "1 Mayfair Place, London",
+                })
+                dispatch_invoices.manual_invoice(conn, {
+                    "id": inv["id"],
+                    "client_id": new_client_id,
+                    "issued": inv["issued"],
+                    "terms_days": "7",
+                    "items": [{"description": "Custom chauffeur hire", "quantity": "1", "unit_price": "250.50"}],
+                    "discount": "0",
+                    "vat_percent": "20",
+                    "comments": "PO #42",
+                })
+                edited = conn.execute("SELECT * FROM invoices WHERE id=?", (inv["id"],)).fetchone()
+                self.assertEqual(edited["client_id"], new_client_id)
+                self.assertEqual(edited["client_name"], "Acme Executive Travel Ltd")
+                self.assertEqual(edited["client_email"], "accounts@acme.example")
+                self.assertEqual(edited["manually_edited"], 1)
+
+                # Completing the booking later must not overwrite the manually edited invoice
+                saved_booking = dict(conn.execute("SELECT * FROM bookings WHERE id=?", (booking["id"],)).fetchone())
+                dispatch_invoices.from_booking(conn, saved_booking, completed=True)
+                after = conn.execute("SELECT * FROM invoices WHERE id=?", (inv["id"],)).fetchone()
+                self.assertEqual(after["client_name"], "Acme Executive Travel Ltd")
+                self.assertEqual(after["comments"], "PO #42")
+
+            # Bootstrap exposes invoice_id for the booking
+            handler.send_json.reset_mock()
+            handler.handle_bootstrap()
+            boot = handler.send_json.call_args.args[0]
+            self.assertEqual(boot["bookings"][0]["invoice_id"], booking["invoice_id"])
+
+    def test_manual_price_validation_and_public_website_rejection(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(db, "DB_FILE", str(Path(folder) / "test.db")), \
+             patch.dict(os.environ, {"SERVER_QUOTES_ENABLED": "1", "GOOGLE_MAPS_SERVER_KEY": "test-only", "QUOTE_SIGNING_SECRET": "s" * 40}), \
+             patch.object(server, "check_auth", return_value=True), \
+             patch.object(server, "broadcast_event"):
+            db.init_db()
+            handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_create_booking"))
+            handler = handler_cls.__new__(handler_cls)
+            handler.headers = {}
+            handler.send_json = Mock()
+
+            base = {
+                "source": "DISPATCH_PORTAL",
+                "customer_name": "Guest",
+                "customer_email": "guest@example.invalid",
+                "pickup_address": "Mayfair, London",
+                "dropoff_address": "Heathrow T5",
+                "pickup_datetime": "2026-12-15 09:30",
+                "vehicle_class": "mercedes_s_class",
+                "manual_price_enabled": True,
+                "manual_net_fare": "0",
+            }
+            handler.handle_create_booking(dict(base))
+            _, status = handler.send_json.call_args.args
+            self.assertEqual(status, 400)
+
+            # Public website cannot bypass server quotes with manual_net_fare
+            handler.send_json.reset_mock()
+            handler.handle_create_booking({
+                **base,
+                "source": "WEBSITE_GACHAUFFEURS",
+                "customer_phone": "+44 7700 900123",
+                "manual_net_fare": "1.00",
+            })
+            _, status = handler.send_json.call_args.args
+            self.assertEqual(status, 409)
