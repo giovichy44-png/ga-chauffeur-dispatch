@@ -297,6 +297,19 @@ def init_db():
     )
     """)
 
+    # Corporate Accounts Table (Approved invoice-only accounts that bypass card payment)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS corporate_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        company_name TEXT NOT NULL,
+        contact_name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL UNIQUE,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """)
+
     dispatch_fleet.init(conn)
     dispatch_invoices.init(conn)
     conn.commit()

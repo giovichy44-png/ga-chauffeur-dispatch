@@ -335,19 +335,24 @@ def refresh_corporate_invoice(conn, invoice_id):
     bookings = [dict(row) for row in rows]
     items = []
     for booking in bookings:
-        for item in booking_invoice_items(booking):
-            items.append({**item, "description": f"{booking['confirmation_code']} · {item['description']}"})
+        req = (booking.get("special_requests") or "").strip()[:160]
+        for idx, item in enumerate(booking_invoice_items(booking)):
+            desc = f"{booking['confirmation_code']} · {item['description']}"
+            if idx == 0 and req:
+                desc += f"\nRequests: {req}"
+            items.append({**item, "description": desc})
     subtotal = sum(item["amount_pence"] for item in items)
     vat = sum(pence(booking.get("vat_amount") or 0) for booking in bookings)
     total = subtotal + vat
+    vat_percent = "20" if vat and vat == rounded(Decimal(subtotal) * Decimal("20") / Decimal("100")) else ""
     needs_review = not total or any(
         sum(item["amount_pence"] for item in booking_invoice_items(booking)) + pence(booking.get("vat_amount") or 0)
         != pence(booking.get("total_fare") or 0) for booking in bookings
     )
-    conn.execute("""UPDATE invoices SET items=?,subtotal_pence=?,vat_pence=?,total_pence=?,delivery=?
+    conn.execute("""UPDATE invoices SET items=?,vat_percent=?,subtotal_pence=?,vat_pence=?,total_pence=?,delivery=?
         WHERE id=? AND archived_at IS NULL AND delivery IN ('draft','review') AND manually_edited=0
         AND checkout_session IS NULL AND NOT EXISTS (SELECT 1 FROM invoice_payments WHERE invoice_id=?)""",
-        (json.dumps(items), subtotal, vat, total, "review" if needs_review else "draft", invoice_id, invoice_id))
+        (json.dumps(items), vat_percent, subtotal, vat, total, "review" if needs_review else "draft", invoice_id, invoice_id))
 
 
 def corporate_invoice_for_booking(conn, booking, name):
@@ -373,9 +378,25 @@ def corporate_invoice_for_booking(conn, booking, name):
             VALUES (?,?,?,?,?,?,'[]','',0,'',0,0,0,'draft')""", (client["id"], client["name"], email,
             client["address"], issued.isoformat(), (issued + timedelta(days=7)).isoformat())).lastrowid
         conn.execute("INSERT INTO corporate_invoice_groups VALUES (?,?,?,?)", (invoice_id, name, email.casefold(), period))
-    conn.execute("INSERT INTO corporate_invoice_bookings VALUES (?,?)", (booking["id"], invoice_id))
+    conn.execute("INSERT OR IGNORE INTO corporate_invoice_bookings VALUES (?,?)", (booking["id"], invoice_id))
     refresh_corporate_invoice(conn, invoice_id)
     return invoice_id, False
+
+
+def attach_booking_to_corporate_invoice(conn, booking, name):
+    grouped = conn.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (booking["id"],)).fetchone()
+    if grouped:
+        refresh_corporate_invoice(conn, grouped["invoice_id"])
+        return grouped["invoice_id"], False
+    individual = conn.execute(
+        """SELECT id FROM invoices WHERE booking_id=? AND archived_at IS NULL AND manually_edited=0
+           AND delivery IN ('draft','review') AND checkout_session IS NULL
+           AND NOT EXISTS (SELECT 1 FROM invoice_payments WHERE invoice_id=invoices.id)""",
+        (booking["id"],)
+    ).fetchone()
+    if individual:
+        conn.execute("DELETE FROM invoices WHERE id=?", (individual["id"],))
+    return corporate_invoice_for_booking(conn, booking, name)
 
 
 def from_booking(conn, booking, *, completed=False, corporate_name=""):
@@ -407,16 +428,27 @@ def from_booking(conn, booking, *, completed=False, corporate_name=""):
                 record_payment(conn, existing["id"], "payment", captured, "Booking payment captured", "booking:" + booking["id"])
         return existing["id"], False
     email = (booking.get("customer_email") or "").strip()
+    corp_row = None
+    if email:
+        try:
+            corp_row = conn.execute(
+                "SELECT company_name FROM corporate_accounts WHERE lower(email)=lower(?) AND active=1 LIMIT 1",
+                (email,)
+            ).fetchone()
+        except Exception:
+            corp_row = None
+    preferred_name = (corp_row["company_name"].strip() if corp_row and corp_row["company_name"] else "") or booking["customer_name"]
     client = conn.execute("""SELECT * FROM invoice_clients WHERE lower(email)=lower(?) AND archived_at IS NULL
-        ORDER BY CASE WHEN lower(trim(name))='suntory europe limited' AND lower(email) LIKE '%@suntory.com' THEN 0
-                      WHEN lower(trim(name))=lower(trim(?)) THEN 1 ELSE 2 END, id LIMIT 1""",
-                          (email, booking["customer_name"])).fetchone() if email else None
+        ORDER BY CASE WHEN lower(trim(name))=lower(trim(?)) THEN 0
+                      WHEN lower(trim(name))='suntory europe limited' AND lower(email) LIKE '%@suntory.com' THEN 1
+                      WHEN lower(trim(name))=lower(trim(?)) THEN 2 ELSE 3 END, id LIMIT 1""",
+                          (email, preferred_name, booking["customer_name"])).fetchone() if email else None
     if not client and not email:
         client = conn.execute("""SELECT * FROM invoice_clients WHERE lower(trim(name))=lower(trim(?)) AND archived_at IS NULL
             ORDER BY id LIMIT 1""", (booking["customer_name"],)).fetchone()
     if not client:
         client_id = conn.execute("INSERT INTO invoice_clients(name,email) VALUES (?,?)",
-                                 (booking["customer_name"], email)).lastrowid
+                                 (preferred_name, email)).lastrowid
         client = conn.execute("SELECT * FROM invoice_clients WHERE id=?", (client_id,)).fetchone()
     invoice_email = email or client["email"]
     vat_percent = "20" if vat and vat == rounded(Decimal(subtotal) * Decimal("20") / Decimal("100")) else ""

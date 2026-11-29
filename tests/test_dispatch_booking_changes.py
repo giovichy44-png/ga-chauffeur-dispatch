@@ -194,3 +194,135 @@ class DispatchBookingChanges(unittest.TestCase):
             })
             _, status = handler.send_json.call_args.args
             self.assertEqual(status, 409)
+
+    def test_corporate_accounts_crud_edit_booking_and_website_bypass(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(db, "DB_FILE", str(Path(folder) / "test.db")), \
+             patch.dict(os.environ, {"SERVER_QUOTES_ENABLED": "off"}), \
+             patch.object(server, "check_auth", return_value=True), \
+             patch.object(server, "send_smtp_email"), patch.object(server, "broadcast_event"):
+            db.init_db()
+            handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_create_booking"))
+            handler = handler_cls.__new__(handler_cls)
+            handler.headers = {}
+            handler.send_customer_confirmation = Mock(return_value=(True, "Sent."))
+            handler.send_json = Mock()
+
+            # 1. Create an existing booking (e.g. Sabri Jari without email initially)
+            handler.handle_create_booking({
+                "source": "DISPATCH_PORTAL",
+                "customer_name": "Sabri Jari",
+                "customer_email": "",
+                "pickup_address": "Mayfair, London",
+                "dropoff_address": "Heathrow T5",
+                "pickup_datetime": "2026-12-18 10:00",
+                "vehicle_class": "mercedes_s_class",
+                "manual_price_enabled": True,
+                "manual_net_fare": "180.00",
+            })
+            first_body, first_status = handler.send_json.call_args.args
+            self.assertEqual(first_status, 201)
+            booking_id = first_body["booking"]["id"]
+            invoice_id = first_body["booking"]["invoice_id"]
+
+            # 2. Edit the booking to add email + register as Corporate Account
+            handler.send_json.reset_mock()
+            handler.handle_edit_booking(booking_id, {
+                "customer_name": "Sabri Jari",
+                "customer_email": "sabri@jariholdings.co.uk",
+                "add_corporate_account": True,
+                "corporate_company_name": "Jari Holdings Ltd",
+            })
+            edit_body = handler.send_json.call_args.args[0]
+            self.assertTrue(edit_body["success"])
+            self.assertEqual(edit_body["corporate_account"]["company_name"], "Jari Holdings Ltd")
+            self.assertEqual(edit_body["corporate_account"]["email"], "sabri@jariholdings.co.uk")
+
+            # Verify booking & draft invoice moved to monthly Corporate Invoice for Jari Holdings Ltd
+            with db.get_connection() as conn:
+                b = conn.execute("SELECT payment_status, payment_method, card_brand FROM bookings WHERE id=?", (booking_id,)).fetchone()
+                self.assertEqual(b["payment_status"], "CORPORATE_INVOICE")
+                self.assertEqual(b["payment_method"], "CORPORATE_INVOICE")
+                self.assertIn("Jari Holdings Ltd", b["card_brand"])
+                grp = conn.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (booking_id,)).fetchone()
+                self.assertIsNotNone(grp)
+                dec_invoice_id = grp["invoice_id"]
+                inv = conn.execute("SELECT client_name, client_email, delivery FROM invoices WHERE id=?", (dec_invoice_id,)).fetchone()
+                self.assertEqual(inv["client_name"], "Jari Holdings Ltd")
+                self.assertEqual(inv["client_email"], "sabri@jariholdings.co.uk")
+                self.assertEqual(inv["delivery"], "draft")
+
+            # 3. Corporate account check recognizes the new email immediately
+            self.assertTrue(server.is_corporate_account_email("SABRI@JariHoldings.co.uk"))
+            accounts = server.list_corporate_accounts()
+            emails = {a["email"]: a for a in accounts}
+            self.assertIn("sabri@jariholdings.co.uk", emails)
+            self.assertEqual(emails["sabri@jariholdings.co.uk"]["total_bookings"], 1)
+
+            # 4. 2nd & 3rd bookings in the SAME month (2026-12) combine onto the SAME monthly draft invoice
+            handler.send_json.reset_mock()
+            handler.handle_create_booking({
+                "source": "WEBSITE_GACHAUFFEURS",
+                "customer_name": "Sabri Jari",
+                "customer_phone": "+44 7700 900111",
+                "customer_email": "sabri@jariholdings.co.uk",
+                "pickup_address": "Heathrow T5",
+                "dropoff_address": "Claridges, Mayfair",
+                "pickup_datetime": "2026-12-22 14:00",
+                "vehicle_class": "mercedes_s_class",
+                "special_requests": "Nameboard at arrivals + chilled water",
+            })
+            web_body, web_status = handler.send_json.call_args.args
+            self.assertEqual(web_status, 201)
+            self.assertEqual(web_body["booking"]["payment_status"], "CORPORATE_INVOICE")
+            self.assertEqual(web_body["booking"]["payment_method"], "CORPORATE_INVOICE")
+            self.assertEqual(web_body["booking"]["invoice_id"], dec_invoice_id)
+
+            handler.send_json.reset_mock()
+            handler.handle_create_booking({
+                "source": "WEBSITE_GACHAUFFEURS",
+                "customer_name": "Sabri Jari",
+                "customer_phone": "+44 7700 900111",
+                "customer_email": "sabri@jariholdings.co.uk",
+                "pickup_address": "Claridges, Mayfair",
+                "dropoff_address": "Heathrow T5",
+                "pickup_datetime": "2026-12-28 08:30",
+                "vehicle_class": "mercedes_s_class",
+            })
+            third_body, third_status = handler.send_json.call_args.args
+            self.assertEqual(third_status, 201)
+            self.assertEqual(third_body["booking"]["invoice_id"], dec_invoice_id)
+
+            with db.get_connection() as conn:
+                dec_inv = conn.execute("SELECT client_name, client_email, delivery, items, total_pence FROM invoices WHERE id=?", (dec_invoice_id,)).fetchone()
+                self.assertEqual(dec_inv["client_name"], "Jari Holdings Ltd")
+                self.assertEqual(dec_inv["delivery"], "draft")
+                self.assertIn("Nameboard at arrivals + chilled water", dec_inv["items"])
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM corporate_invoice_bookings WHERE invoice_id=?", (dec_invoice_id,)).fetchone()[0],
+                    3
+                )
+                expected_total = dispatch_invoices.pence(
+                    first_body["booking"]["total_fare"] + web_body["booking"]["total_fare"] + third_body["booking"]["total_fare"]
+                )
+                self.assertEqual(dec_inv["total_pence"], expected_total)
+
+            # 5. A booking in the NEXT month (2027-01) starts a separate January draft invoice
+            handler.send_json.reset_mock()
+            handler.handle_create_booking({
+                "source": "WEBSITE_GACHAUFFEURS",
+                "customer_name": "Sabri Jari",
+                "customer_phone": "+44 7700 900111",
+                "customer_email": "sabri@jariholdings.co.uk",
+                "pickup_address": "Mayfair, London",
+                "dropoff_address": "Heathrow T5",
+                "pickup_datetime": "2027-01-05 09:00",
+                "vehicle_class": "mercedes_s_class",
+            })
+            jan_body, jan_status = handler.send_json.call_args.args
+            self.assertEqual(jan_status, 201)
+            self.assertNotEqual(jan_body["booking"]["invoice_id"], dec_invoice_id)
+
+            # 6. Removing the corporate account disables future bypass
+            with db.get_connection() as conn:
+                server.delete_corporate_account(conn, email="sabri@jariholdings.co.uk")
+            self.assertFalse(server.is_corporate_account_email("sabri@jariholdings.co.uk"))

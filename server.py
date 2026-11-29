@@ -379,8 +379,13 @@ DEFAULT_CORPORATE_EMAILS = {
     "garaqishvili@gmail.com",
 }
 
-def get_corporate_account_emails():
-    emails = set(DEFAULT_CORPORATE_EMAILS)
+DEFAULT_CORPORATE_PROFILES = {
+    "makiko.thomas@suntory.com": ("Suntory Europe Limited", "Makiko Thomas"),
+    "garaqishvili@gmail.com": ("GA Chauffeurs Corporate", "Giorgi Araqishvili"),
+}
+
+def _env_corporate_emails():
+    emails = set()
     extra = os.environ.get("CORPORATE_ACCOUNT_EMAILS", "")
     for item in extra.split(","):
         cleaned = item.strip().lower()
@@ -388,10 +393,184 @@ def get_corporate_account_emails():
             emails.add(cleaned)
     return emails
 
-def is_corporate_account_email(email):
-    if not email:
-        return False
-    return str(email).strip().lower() in get_corporate_account_emails()
+def list_corporate_accounts(conn=None):
+    own_conn = conn is None
+    if own_conn:
+        conn = db.get_connection()
+    try:
+        try:
+            rows = conn.execute(
+                "SELECT id, company_name, contact_name, email, active, created_at, updated_at "
+                "FROM corporate_accounts ORDER BY lower(company_name), id"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+
+        by_email = {}
+        disabled = set()
+        for row in rows:
+            item = dict(row)
+            em = (item.get("email") or "").strip().lower()
+            if not em:
+                continue
+            if not item.get("active", 1):
+                disabled.add(em)
+                continue
+            by_email[em] = {
+                "id": item["id"],
+                "company_name": item["company_name"],
+                "contact_name": item.get("contact_name") or "",
+                "email": em,
+                "source": "dispatch",
+                "created_at": item.get("created_at") or "",
+                "updated_at": item.get("updated_at") or "",
+            }
+
+        for em in sorted(DEFAULT_CORPORATE_EMAILS | _env_corporate_emails()):
+            if em in by_email or em in disabled:
+                continue
+            comp, contact = DEFAULT_CORPORATE_PROFILES.get(em, (em.split("@")[0].title(), ""))
+            by_email[em] = {
+                "id": None,
+                "company_name": comp,
+                "contact_name": contact,
+                "email": em,
+                "source": "default" if em in DEFAULT_CORPORATE_EMAILS else "env",
+                "created_at": "",
+                "updated_at": "",
+            }
+
+        counts = {}
+        try:
+            for brow in conn.execute("""
+                SELECT lower(trim(customer_email)) AS em,
+                       COUNT(*) AS total_bookings,
+                       SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END) AS completed_bookings,
+                       SUM(CASE WHEN status = 'COMPLETED' AND COALESCE(payment_status, '') != 'PAID' THEN 1 ELSE 0 END) AS ready_to_invoice,
+                       MAX(pickup_datetime) AS latest_pickup
+                FROM bookings
+                WHERE status NOT IN ('DELETED', 'CANCELLED') AND trim(COALESCE(customer_email, '')) != ''
+                GROUP BY lower(trim(customer_email))
+            """).fetchall():
+                counts[brow["em"]] = dict(brow)
+        except sqlite3.OperationalError:
+            pass
+
+        accounts = []
+        for em, acct in by_email.items():
+            stats = counts.get(em, {})
+            accounts.append({
+                **acct,
+                "total_bookings": int(stats.get("total_bookings") or 0),
+                "completed_bookings": int(stats.get("completed_bookings") or 0),
+                "ready_to_invoice": int(stats.get("ready_to_invoice") or 0),
+                "latest_pickup": stats.get("latest_pickup") or "",
+            })
+        accounts.sort(key=lambda a: (a["company_name"].lower(), a["email"]))
+        return accounts
+    finally:
+        if own_conn:
+            conn.close()
+
+def get_corporate_account_by_email(email, conn=None):
+    cleaned = str(email or "").strip().lower()
+    if not cleaned or "@" not in cleaned:
+        return None
+    for acct in list_corporate_accounts(conn):
+        if acct["email"] == cleaned:
+            return acct
+    return None
+
+def get_corporate_account_emails(conn=None):
+    return {acct["email"] for acct in list_corporate_accounts(conn)}
+
+def is_corporate_account_email(email, conn=None):
+    return get_corporate_account_by_email(email, conn) is not None
+
+def save_corporate_account(conn, company_name, contact_name, email, account_id=None):
+    company = str(company_name or "").strip()
+    contact = str(contact_name or "").strip()
+    cleaned_email = str(email or "").strip().lower()
+    if not company or len(company) > 160:
+        raise ValueError("Enter a valid company name (up to 160 characters).")
+    if len(contact) > 160:
+        raise ValueError("Contact name must be 160 characters or fewer.")
+    if not cleaned_email or len(cleaned_email) > 254 or not dispatch_invoices.EMAIL.fullmatch(cleaned_email):
+        raise ValueError("Enter a valid email address.")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if account_id:
+        conflict = conn.execute(
+            "SELECT id FROM corporate_accounts WHERE lower(email)=lower(?) AND id != ?",
+            (cleaned_email, int(account_id))
+        ).fetchone()
+        if conflict:
+            raise ValueError("Another corporate account already uses that email address.")
+        res = conn.execute(
+            "UPDATE corporate_accounts SET company_name=?, contact_name=?, email=?, active=1, updated_at=? WHERE id=?",
+            (company, contact, cleaned_email, now_str, int(account_id))
+        )
+        if not res.rowcount:
+            raise ValueError("Corporate account not found.")
+        saved_id = int(account_id)
+    else:
+        conn.execute(
+            """INSERT INTO corporate_accounts (company_name, contact_name, email, active, created_at, updated_at)
+               VALUES (?, ?, ?, 1, ?, ?)
+               ON CONFLICT(email) DO UPDATE SET
+                   company_name=excluded.company_name,
+                   contact_name=excluded.contact_name,
+                   active=1,
+                   updated_at=excluded.updated_at""",
+            (company, contact, cleaned_email, now_str, now_str)
+        )
+        saved_id = conn.execute(
+            "SELECT id FROM corporate_accounts WHERE lower(email)=lower(?)", (cleaned_email,)
+        ).fetchone()["id"]
+
+    existing_client = conn.execute(
+        "SELECT id FROM invoice_clients WHERE lower(email)=lower(?) AND archived_at IS NULL ORDER BY id LIMIT 1",
+        (cleaned_email,)
+    ).fetchone()
+    if not existing_client:
+        conn.execute("INSERT INTO invoice_clients(name, email) VALUES (?, ?)", (company, cleaned_email))
+
+    row = conn.execute(
+        "SELECT id, company_name, contact_name, email, active, created_at, updated_at FROM corporate_accounts WHERE id=?",
+        (saved_id,)
+    ).fetchone()
+    return dict(row)
+
+def delete_corporate_account(conn, account_id=None, email=None):
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cleaned_email = str(email or "").strip().lower()
+    if account_id:
+        row = conn.execute("SELECT id, email FROM corporate_accounts WHERE id=?", (int(account_id),)).fetchone()
+        if not row:
+            raise ValueError("Corporate account not found.")
+        cleaned_email = (row["email"] or "").strip().lower()
+        if cleaned_email in DEFAULT_CORPORATE_EMAILS or cleaned_email in _env_corporate_emails():
+            conn.execute("UPDATE corporate_accounts SET active=0, updated_at=? WHERE id=?", (now_str, int(account_id)))
+        else:
+            conn.execute("DELETE FROM corporate_accounts WHERE id=?", (int(account_id),))
+        return cleaned_email
+    if cleaned_email:
+        row = conn.execute("SELECT id FROM corporate_accounts WHERE lower(email)=lower(?)", (cleaned_email,)).fetchone()
+        if row:
+            if cleaned_email in DEFAULT_CORPORATE_EMAILS or cleaned_email in _env_corporate_emails():
+                conn.execute("UPDATE corporate_accounts SET active=0, updated_at=? WHERE id=?", (now_str, row["id"]))
+            else:
+                conn.execute("DELETE FROM corporate_accounts WHERE id=?", (row["id"],))
+        elif cleaned_email in DEFAULT_CORPORATE_EMAILS or cleaned_email in _env_corporate_emails():
+            comp, contact = DEFAULT_CORPORATE_PROFILES.get(cleaned_email, (cleaned_email, ""))
+            conn.execute(
+                "INSERT INTO corporate_accounts (company_name, contact_name, email, active, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
+                (comp, contact, cleaned_email, now_str, now_str)
+            )
+        else:
+            raise ValueError("Corporate account not found.")
+        return cleaned_email
+    raise ValueError("Specify a corporate account to remove.")
 
 GOOGLE_PLACES_BROWSER_KEY = os.environ.get("GOOGLE_PLACES_BROWSER_KEY", "AIzaSyDNHZ7EWxRbvZVpuzAMJzfnKL4n4EPr9Xo").strip()
 
@@ -2285,11 +2464,17 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             })
             return
 
+        if path == "/api/corporate-accounts":
+            self.send_json({"ok": True, "corporate_accounts": list_corporate_accounts()})
+            return
+
         if path == "/api/corporate-check":
             email_val = query.get("email", [""])[0].strip().lower()
+            corp = get_corporate_account_by_email(email_val)
             self.send_json({
                 "ok": True,
-                "corporate": is_corporate_account_email(email_val),
+                "corporate": corp is not None,
+                "company_name": corp["company_name"] if corp else "",
                 "email": email_val
             })
             return
@@ -2879,6 +3064,44 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.send_json(response, status)
             return
 
+        if path == "/api/corporate-accounts":
+            if not isinstance(payload, dict):
+                self.send_json({"error": "Invalid corporate account details."}, 400)
+                return
+            try:
+                with db.get_connection() as conn:
+                    account = save_corporate_account(
+                        conn,
+                        payload.get("company_name"),
+                        payload.get("contact_name", ""),
+                        payload.get("email"),
+                        account_id=payload.get("id") or None,
+                    )
+                    accounts = list_corporate_accounts(conn)
+                broadcast_event("corporate_accounts_updated", {"email": account["email"]})
+                self.send_json({"success": True, "account": account, "corporate_accounts": accounts}, 201 if not payload.get("id") else 200)
+            except (ValueError, TypeError) as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+
+        if path == "/api/corporate-accounts/delete":
+            if not isinstance(payload, dict):
+                self.send_json({"error": "Invalid corporate account request."}, 400)
+                return
+            try:
+                with db.get_connection() as conn:
+                    removed_email = delete_corporate_account(
+                        conn,
+                        account_id=payload.get("id") or None,
+                        email=payload.get("email") or None,
+                    )
+                    accounts = list_corporate_accounts(conn)
+                broadcast_event("corporate_accounts_updated", {"email": removed_email})
+                self.send_json({"success": True, "removed_email": removed_email, "corporate_accounts": accounts})
+            except (ValueError, TypeError) as error:
+                self.send_json({"error": str(error)}, 400)
+            return
+
         if path == "/api/customer-chat":
             if len(post_data) > 8192:
                 self.send_json({"error": "Message is too long."}, 413)
@@ -3196,6 +3419,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         driver_messages = [dict(r) for r in cursor.fetchall()]
 
         pending_alerts = booking_alerts.pending(conn)
+        corporate_accounts = list_corporate_accounts(conn)
         conn.close()
         self.send_json({
             "bookings": bookings,
@@ -3203,6 +3427,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "confirmations": confirmations,
             "driver_messages": driver_messages,
             "pending_alerts": pending_alerts,
+            "corporate_accounts": corporate_accounts,
             "unread_customer_messages": customer_chat.unread_count()
         })
 
@@ -3583,13 +3808,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         existing_intent=payload.get('payment_intent_id')
         test_no_charge = bool(payload.get("test_no_charge") or str(payload.get("payment_mode", "")).upper() == "TEST_PREAUTH")
-        is_corporate_booking = bool(corporate_name) or is_corporate_account_email(payload.get("customer_email"))
+        matched_corporate = get_corporate_account_by_email(payload.get("customer_email"), conn)
+        is_corporate_booking = bool(corporate_name) or matched_corporate is not None
         binding_fields=['stops','customer_name','customer_email','customer_phone','pickup_address','dropoff_address','pickup_datetime','vehicle_class','service_type','hours','passenger_count','large_cases','medium_cases','hand_luggage']
         binding=hashlib.sha256(json.dumps({k:payload.get(k) for k in binding_fields},sort_keys=True).encode()).hexdigest()
         if is_corporate_booking:
             payment_method = "CORPORATE_INVOICE"
             payment_status = "CORPORATE_INVOICE"
-            card_brand = "Corporate Account (Invoice)"
+            corp_label = corporate_name or (matched_corporate["company_name"] if matched_corporate else "")
+            card_brand = f"Corporate Account ({corp_label})" if corp_label else "Corporate Account (Invoice)"
             card_last4 = None
             card_auth_code = f"CORP-{code}"
             preauth_amount = total_fare
@@ -3863,7 +4090,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                                 action_note)
 
         saved_booking = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
-        invoice_id, _ = dispatch_invoices.from_booking(conn, saved_booking, corporate_name=corporate_name)
+        effective_corporate_name = corporate_name or (matched_corporate["company_name"] if matched_corporate else "")
+        invoice_id, _ = dispatch_invoices.from_booking(conn, saved_booking, corporate_name=effective_corporate_name)
         invoice_number = dispatch_invoices.number(invoice_id)
 
         conn.commit()
@@ -4207,13 +4435,44 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             parking_fee, dropoff_fee, congestion_charge, vat_amount, total_fare,
             now_str, real_id
         ))
+        corporate_account_saved = None
+        if payload.get("add_corporate_account") is True:
+            corp_company = str(payload.get("corporate_company_name") or "").strip() or customer_name
+            try:
+                corporate_account_saved = save_corporate_account(conn, corp_company, customer_name, customer_email)
+            except ValueError as error:
+                conn.rollback()
+                conn.close()
+                self.send_json({"error": str(error)}, 400)
+                return
+            if booking.get("payment_status") != "PAID":
+                cursor.execute(
+                    """UPDATE bookings
+                       SET payment_method = 'CORPORATE_INVOICE',
+                           payment_status = 'CORPORATE_INVOICE',
+                           card_brand = ?,
+                           card_auth_code = COALESCE(card_auth_code, ?),
+                           updated_at = ?
+                       WHERE id = ?""",
+                    (f"Corporate Account ({corporate_account_saved['company_name']})",
+                     f"CORP-{booking.get('confirmation_code', real_id)}", now_str, real_id)
+                )
+            updated_for_corp = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (real_id,)).fetchone())
+            dispatch_invoices.attach_booking_to_corporate_invoice(conn, updated_for_corp, corporate_account_saved["company_name"])
+
         changes = dict(customer_name=customer_name, customer_phone=customer_phone, customer_email=customer_email,
                        pickup_datetime=pickup_datetime, pickup_address=pickup_address, dropoff_address=dropoff_address,
                        flight_number=flight_number, vehicle_class=vehicle_class, passenger_count=passenger_count,
                        large_cases=large_cases, medium_cases=medium_cases, hand_luggage=hand_luggage,
                        special_requests=special_requests, stops=encoded_stops, total_fare=total_fare)
+        note = booking_alerts.describe_changes(booking, changes)
+        if corporate_account_saved:
+            note = (note + " " if note else "") + f"Added {corporate_account_saved['email']} as Corporate Account ({corporate_account_saved['company_name']})."
         self.log_booking_action(conn, real_id, booking.get("chauffeur_id"), "DISPATCH_AMENDED_BOOKING",
-                                "Dispatch account", booking_alerts.describe_changes(booking, changes))
+                                "Dispatch account", note)
+        grouped = cursor.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (real_id,)).fetchone()
+        if grouped:
+            dispatch_invoices.refresh_corporate_invoice(conn, grouped["invoice_id"])
         if booking["status"] == "COMPLETED":
             updated = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (real_id,)).fetchone())
             dispatch_invoices.from_booking(conn, {**updated, "captured_booking_amount": 0}, completed=True)
@@ -4224,7 +4483,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         if payload.get("send_confirmation") is True:
             _, status = self._send_booking_confirmation(real_id, {"recipient_email": customer_email})
             confirmation_sent = status == 200
-        self.send_json({"success": True, "booking_id": real_id, "confirmation_sent": confirmation_sent})
+        self.send_json({
+            "success": True,
+            "booking_id": real_id,
+            "confirmation_sent": confirmation_sent,
+            "corporate_account": corporate_account_saved
+        })
 
     def handle_send_booking_confirmation(self, booking_id, payload):
         response, status = self._send_booking_confirmation(booking_id, payload)

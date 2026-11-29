@@ -7,7 +7,7 @@ import db
 import dispatch_invoices
 import dispatch_fleet
 
-TABLES = ("fleet_vehicles", "bookings", "confirmations", "action_logs", "driver_messages", "customer_chat_messages", "alert_receipts", *dispatch_invoices.TABLES)
+TABLES = ("fleet_vehicles", "corporate_accounts", "bookings", "confirmations", "action_logs", "driver_messages", "customer_chat_messages", "alert_receipts", *dispatch_invoices.TABLES)
 FLEET_FIELDS = ("id", "name", "phone", "avatar", "rating", "trips_count", "vehicle_model", "vehicle_class",
                 "license_plate", "passenger_capacity", "luggage_capacity", "status", "lat", "lng", "current_zone",
                 "email", "pco_license", "docs_verified", "call_sign", "fleet_vehicle_id", "photo_jpeg")
@@ -62,6 +62,8 @@ def restore(snapshot):
                 conn.execute("UPDATE chauffeurs SET fleet_vehicle_id=NULL")
                 conn.execute("DELETE FROM fleet_vehicles")
                 dispatch_fleet.migrate_legacy(conn)
+            if snapshot.get("corporate_accounts"):
+                conn.execute("DELETE FROM corporate_accounts")
             for table in TABLES:
                 if table == "fleet_vehicles":
                     restored[table] = len(snapshot.get(table, []))
