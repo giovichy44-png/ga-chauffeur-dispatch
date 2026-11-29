@@ -8,6 +8,7 @@ const App = {
   bookings: [],
   chauffeurs: [],
   confirmations: [],
+  corporateAccounts: [],
   driverMessages: [],
   activeCommsChauffeurId: '',
   activeFilter: 'ACTIVE',
@@ -291,11 +292,13 @@ function hydrateFromLocalCache() {
       App.bookings = cached.bookings;
       App.chauffeurs = cached.chauffeurs || [];
       App.confirmations = cached.confirmations || [];
+      App.corporateAccounts = cached.corporateAccounts || [];
       updateTopCarCards();
       populateDriverSelectDropdown();
       renderJobsList();
       renderFleetThinTable();
       renderOutboxTable();
+      renderCorporateAccounts();
       renderDriverView();
     }
   } catch (_) {}
@@ -306,7 +309,8 @@ function saveToLocalCache() {
     localStorage.setItem('ga_dispatch_instant_cache_v1', JSON.stringify({
       bookings: App.bookings,
       chauffeurs: App.chauffeurs,
-      confirmations: App.confirmations
+      confirmations: App.confirmations,
+      corporateAccounts: App.corporateAccounts
     }));
   } catch (_) {}
 }
@@ -369,6 +373,8 @@ function switchTab(tabId) {
     renderDriverView();
   } else if (tabId === 'fleet') {
     renderFleetThinTable();
+  } else if (tabId === 'corporate') {
+    renderCorporateAccounts();
   }
 }
 
@@ -384,6 +390,7 @@ async function loadData() {
       App.bookings = data.bookings || [];
       App.chauffeurs = data.chauffeurs || [];
       App.confirmations = data.confirmations || [];
+      App.corporateAccounts = data.corporate_accounts || [];
       App.driverMessages = data.driver_messages || [];
       App.pendingAlerts = data.pending_alerts || [];
       enableDispatchPush(document.getElementById('dispatch-phone-push'), true);
@@ -410,6 +417,7 @@ async function loadData() {
     renderJobsList();
     renderFleetThinTable();
     renderOutboxTable();
+    renderCorporateAccounts();
     renderDriverView();
     if (document.getElementById('modal-customer-chat')?.style.display === 'flex') refreshCustomerChat();
     if (document.getElementById('modal-driver-comms')?.style.display === 'flex') {
@@ -706,6 +714,7 @@ function renderJobsList() {
           </div>
 
           <div class="action-btn-group">
+            <button class="btn btn-secondary" onclick="sendBookingConfirmationEmail('${b.id}')">✉️ Resend Confirmation</button>
             <button class="btn btn-secondary" onclick="viewVoucher('${b.id}')">Voucher</button>
             ${b.invoice_id ? `<button class="btn btn-secondary" onclick="openBookingInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;">Edit Invoice</button>` : ''}
             <button class="btn btn-secondary" onclick="requestTaxInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;" >Request tax invoice</button>
@@ -919,7 +928,7 @@ function renderCdsDispatchTable(filtered) {
             ${b.status === 'DELETED' ? '<option value="restore">Restore booking</option>' : `<option value="edit">Edit booking</option>
             <option value="duplicate">Duplicate booking</option>
             <option value="delete">Delete test booking</option>`}
-            <option value="email">Send confirmation email</option>
+            <option value="email">Resend confirmation email</option>
             ${b.invoice_id ? '<option value="editInvoice">Edit invoice</option>' : ''}
             <option value="invoice">Request tax invoice</option>
             <option value="voucher">View voucher</option>
@@ -1010,7 +1019,7 @@ function renderCdsDispatchTable(filtered) {
                 <button type="button" class="excel-act-btn" onclick="duplicateBooking('${b.id}')">Duplicate booking</button>
                 <button type="button" class="excel-act-btn" onclick="changeBookingArchive('${b.id}', '${b.status === 'DELETED' ? 'restore' : 'delete'}')">${b.status === 'DELETED' ? 'Restore booking' : 'Delete test booking'}</button>
                 <button type="button" class="excel-act-btn gold" onclick="openEditBookingModal('${b.id}')">✏️ Edit Booking</button>
-                <button type="button" class="excel-act-btn" onclick="sendBookingConfirmationEmail('${b.id}')">✉️ Send Confirmation</button>
+                <button type="button" class="excel-act-btn" onclick="sendBookingConfirmationEmail('${b.id}')">✉️ Resend Confirmation</button>
                 <button type="button" class="excel-act-btn" onclick="viewVoucher('${b.id}')">Voucher</button>
                 <button type="button" class="excel-act-btn" onclick="openBookingLog('${b.id}')">Booking log</button>
                 ${b.invoice_id ? `<button type="button" class="excel-act-btn gold" onclick="openBookingInvoice('${b.id}')">🧾 Edit Invoice</button>` : ''}
@@ -1034,12 +1043,19 @@ function renderCdsDispatchTable(filtered) {
 async function sendBookingConfirmationEmail(bookingId) {
   const b = App.bookings.find(x => x.id === bookingId);
   if (!b) return;
+  const entered = prompt(`Resend booking confirmation for ${b.confirmation_code} to email address:`, b.customer_email || '');
+  if (entered === null) return;
+  const recipient = entered.trim();
+  if (!recipient || !recipient.includes('@')) {
+    alert('Please enter a valid email address.');
+    return;
+  }
   showToast(`✉️ Sending confirmation email for ${b.confirmation_code}...`);
   try {
     const res = await fetch(`/api/bookings/${bookingId}/send-confirmation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient_email: b.customer_email })
+      body: JSON.stringify({ recipient_email: recipient })
     });
     const data = await res.json();
     if (data.success) {
@@ -1104,22 +1120,53 @@ function openEditBookingModal(bookingId) {
   document.getElementById('eb-waiting').value = Number(b.waiting_fee ?? 0).toFixed(2);
   document.getElementById('eb-extra-stops').value = Number(b.extra_stops_fee ?? 0).toFixed(2);
   document.getElementById('eb-notes').value = b.special_requests || '';
+  const emailLower = String(b.customer_email || '').trim().toLowerCase();
+  const existingCorp = (App.corporateAccounts || []).find(a => a.email === emailLower);
+  const corpChk = document.getElementById('eb-corporate-account');
+  const corpComp = document.getElementById('eb-corporate-company');
+  const corpStatus = document.getElementById('eb-corporate-status');
+  if (corpChk) corpChk.checked = Boolean(existingCorp);
+  if (corpComp) corpComp.value = existingCorp ? (existingCorp.company_name || '') : '';
+  if (corpStatus) {
+    corpStatus.style.display = existingCorp ? 'block' : 'none';
+    corpStatus.textContent = existingCorp ? `✓ Approved Corporate Account: ${existingCorp.company_name}` : '';
+  }
+  toggleEditBookingCorporate();
   openModal('modal-edit-booking');
+}
+
+function toggleEditBookingCorporate() {
+  const checked = Boolean(document.getElementById('eb-corporate-account')?.checked);
+  const wrap = document.getElementById('eb-corporate-company-wrap');
+  if (wrap) wrap.style.display = checked ? 'block' : 'none';
 }
 
 async function submitEditBooking(e) {
   e.preventDefault();
   const bookingId = document.getElementById('eb-id').value;
   if (!bookingId) return;
+  const emailVal = (document.getElementById('eb-email').value || '').trim();
+  const addCorp = Boolean(document.getElementById('eb-corporate-account')?.checked);
+  const sendConf = e.submitter?.name === 'send_confirmation';
+  if (addCorp && (!emailVal || !emailVal.includes('@'))) {
+    alert('Please enter a valid customer email address to add as a Corporate Account.');
+    document.getElementById('eb-email')?.focus();
+    return;
+  }
+  if (sendConf && (!emailVal || !emailVal.includes('@'))) {
+    alert('Please enter a customer email address to send a confirmation.');
+    document.getElementById('eb-email')?.focus();
+    return;
+  }
   const payload = {
     stops: editStops.values(),
-    send_confirmation: e.submitter?.name === 'send_confirmation',
+    send_confirmation: sendConf,
     pickup_datetime: document.getElementById('eb-datetime').value.replace('T', ' '),
     vehicle_class: document.getElementById('eb-vehicle').value,
     customer_name: document.getElementById('eb-name').value,
     customer_title: document.getElementById('eb-title').value,
     customer_phone: document.getElementById('eb-phone').value,
-    customer_email: document.getElementById('eb-email').value,
+    customer_email: emailVal,
     flight_number: document.getElementById('eb-flight').value,
     pickup_address: document.getElementById('eb-pickup').value,
     dropoff_address: document.getElementById('eb-dropoff').value,
@@ -1128,7 +1175,9 @@ async function submitEditBooking(e) {
     fare_amount: parseFloat(document.getElementById('eb-fare').value || 165.0),
     waiting_fee: document.getElementById('eb-waiting').value || '0',
     extra_stops_fee: document.getElementById('eb-extra-stops').value || '0',
-    special_requests: document.getElementById('eb-notes').value
+    special_requests: document.getElementById('eb-notes').value,
+    add_corporate_account: addCorp,
+    corporate_company_name: (document.getElementById('eb-corporate-company')?.value || '').trim()
   };
   try {
     const res = await fetch(`/api/bookings/${bookingId}/edit`, {
@@ -1139,7 +1188,8 @@ async function submitEditBooking(e) {
     const data = await res.json();
     if (data.success) {
       closeModal('modal-edit-booking');
-      showToast(payload.send_confirmation ? (data.confirmation_sent ? 'Saved and confirmation sent.' : 'Saved. Confirmation could not be sent.') : 'Saved without emailing.');
+      const corpMsg = data.corporate_account ? ` Corporate account saved for ${data.corporate_account.company_name}.` : '';
+      showToast((payload.send_confirmation ? (data.confirmation_sent ? 'Saved and confirmation sent.' : 'Saved. Confirmation could not be sent.') : 'Saved without emailing.') + corpMsg);
       loadData();
     } else {
       alert(data.error || 'Could not update booking');
@@ -1147,6 +1197,151 @@ async function submitEditBooking(e) {
   } catch (err) {
     alert('Failed to update booking');
   }
+}
+
+function renderCorporateAccounts() {
+  const accounts = App.corporateAccounts || [];
+  const badge = document.getElementById('badge-corporate-count');
+  if (badge) badge.textContent = String(accounts.length);
+
+  const outboxList = document.getElementById('outbox-corporate-list');
+  if (outboxList) {
+    if (!accounts.length) {
+      outboxList.textContent = 'None configured yet';
+    } else {
+      outboxList.innerHTML = accounts
+        .map(a => `${escapeHtml(a.company_name)} (${escapeHtml(a.email)})`)
+        .join(', ');
+    }
+  }
+
+  const tbody = document.getElementById('corporate-accounts-table-body');
+  if (!tbody) return;
+  const search = (document.getElementById('corp-search')?.value || '').trim().toLowerCase();
+  const filtered = accounts.filter(a =>
+    !search ||
+    (a.company_name || '').toLowerCase().includes(search) ||
+    (a.contact_name || '').toLowerCase().includes(search) ||
+    (a.email || '').toLowerCase().includes(search)
+  );
+
+  if (!filtered.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--text-muted); padding: 20px;">${search ? 'No matching corporate accounts.' : 'No corporate accounts yet. Add one above.'}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = filtered.map(a => {
+    const readyBadge = a.ready_to_invoice > 0
+      ? `<span style="background: rgba(201, 184, 148, 0.2); border: 1px solid var(--gold-accent); color: var(--gold-accent); font-size: 11px; font-weight: 700; padding: 2px 6px; border-radius: 4px; margin-left: 6px;">${a.ready_to_invoice} to invoice</span>`
+      : '';
+    const bookingsSummary = `${a.completed_bookings || 0} completed / ${a.total_bookings || 0} total`;
+    const encodedEmail = encodeURIComponent(a.email);
+    return `
+      <tr>
+        <td><strong>${escapeHtml(a.company_name)}</strong></td>
+        <td>${escapeHtml(a.contact_name || '—')}</td>
+        <td><span style="color: var(--gold-accent);">${escapeHtml(a.email)}</span></td>
+        <td>${escapeHtml(bookingsSummary)}${readyBadge}</td>
+        <td style="text-align: right; white-space: nowrap;">
+          <button type="button" class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="viewCorporateBookings(decodeURIComponent('${encodedEmail}'))">View Jobs</button>
+          <a class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; text-decoration: none;" href="/invoices.html">Invoices</a>
+          <button type="button" class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="editCorporateAccount(decodeURIComponent('${encodedEmail}'))">Edit</button>
+          <button type="button" class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; border-color: rgba(239,68,68,0.45); color: #f87171;" onclick="removeCorporateAccount(decodeURIComponent('${encodedEmail}'))">Remove</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function resetCorporateAccountForm() {
+  const form = document.getElementById('corporate-account-form');
+  if (form) form.reset();
+  const idInput = document.getElementById('corp-id');
+  if (idInput) idInput.value = '';
+  const title = document.getElementById('corp-form-title');
+  if (title) title.textContent = '🏢 Create Corporate Account';
+  const btn = document.getElementById('btn-save-corporate');
+  if (btn) btn.textContent = 'Create Corporate Account';
+  const cancelBtn = document.getElementById('btn-cancel-corporate');
+  if (cancelBtn) cancelBtn.style.display = 'none';
+}
+
+function editCorporateAccount(email) {
+  const acct = (App.corporateAccounts || []).find(a => a.email === String(email || '').toLowerCase());
+  if (!acct) return;
+  document.getElementById('corp-id').value = acct.id ? String(acct.id) : '';
+  document.getElementById('corp-company').value = acct.company_name || '';
+  document.getElementById('corp-contact').value = acct.contact_name || '';
+  document.getElementById('corp-email').value = acct.email || '';
+  document.getElementById('corp-form-title').textContent = `✏️ Edit Corporate Account (${acct.company_name})`;
+  document.getElementById('btn-save-corporate').textContent = 'Save Changes';
+  document.getElementById('btn-cancel-corporate').style.display = 'inline-flex';
+  document.getElementById('corp-company').focus();
+}
+
+async function submitCorporateAccount(e) {
+  e.preventDefault();
+  const btn = document.getElementById('btn-save-corporate');
+  const idVal = document.getElementById('corp-id').value;
+  const payload = {
+    id: idVal ? Number(idVal) : null,
+    company_name: document.getElementById('corp-company').value.trim(),
+    contact_name: document.getElementById('corp-contact').value.trim(),
+    email: document.getElementById('corp-email').value.trim()
+  };
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/corporate-accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not save corporate account.');
+      return;
+    }
+    App.corporateAccounts = data.corporate_accounts || App.corporateAccounts;
+    resetCorporateAccountForm();
+    renderCorporateAccounts();
+    showToast(`🏢 Corporate account saved: ${data.account.company_name} (${data.account.email})`);
+    loadData();
+  } catch (err) {
+    alert('Failed to save corporate account.');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function removeCorporateAccount(email) {
+  const acct = (App.corporateAccounts || []).find(a => a.email === String(email || '').toLowerCase());
+  const label = acct ? `${acct.company_name} (${acct.email})` : email;
+  if (!confirm(`Remove corporate account ${label}? Future bookings using this email will require card payment.`)) return;
+  try {
+    const res = await fetch('/api/corporate-accounts/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: acct?.id || null, email })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not remove corporate account.');
+      return;
+    }
+    App.corporateAccounts = data.corporate_accounts || [];
+    renderCorporateAccounts();
+    showToast(`Removed corporate account ${email}`);
+    loadData();
+  } catch (err) {
+    alert('Failed to remove corporate account.');
+  }
+}
+
+function viewCorporateBookings(email) {
+  switchTab('jobs');
+  const search = document.getElementById('jobs-search-input');
+  if (search) search.value = email || '';
+  renderJobsList();
 }
 
 function toggleExpandFleetRow(chId, evt) {
