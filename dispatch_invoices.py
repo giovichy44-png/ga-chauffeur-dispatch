@@ -411,19 +411,24 @@ def from_booking(conn, booking, *, completed=False, corporate_name=""):
         ORDER BY CASE WHEN lower(trim(name))='suntory europe limited' AND lower(email) LIKE '%@suntory.com' THEN 0
                       WHEN lower(trim(name))=lower(trim(?)) THEN 1 ELSE 2 END, id LIMIT 1""",
                           (email, booking["customer_name"])).fetchone() if email else None
+    if not client and not email:
+        client = conn.execute("""SELECT * FROM invoice_clients WHERE lower(trim(name))=lower(trim(?)) AND archived_at IS NULL
+            ORDER BY id LIMIT 1""", (booking["customer_name"],)).fetchone()
     if not client:
         client_id = conn.execute("INSERT INTO invoice_clients(name,email) VALUES (?,?)",
                                  (booking["customer_name"], email)).lastrowid
         client = conn.execute("SELECT * FROM invoice_clients WHERE id=?", (client_id,)).fetchone()
+    invoice_email = email or client["email"]
+    vat_percent = "20" if vat and vat == rounded(Decimal(subtotal) * Decimal("20") / Decimal("100")) else ""
     issued = today()
     paid = completed and booking.get("payment_status") == "PAID" and not needs_review
     invoice_id = conn.execute("""INSERT INTO invoices(booking_id,client_id,client_name,client_email,client_address,
          issued,due,items,comments,discount_pence,vat_percent,vat_pence,subtotal_pence,total_pence,delivery,paid)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (booking["id"], client["id"], client["name"], email, client["address"], issued.isoformat(),
+        (booking["id"], client["id"], client["name"], invoice_email, client["address"], issued.isoformat(),
          (issued + timedelta(days=7)).isoformat(), json.dumps(items),
          REVIEW_COMMENT if needs_review else "", 0,
-         "", vat, subtotal, total, "review" if needs_review else "draft", 0)).lastrowid
+         vat_percent, vat, subtotal, total, "review" if needs_review else "draft", 0)).lastrowid
     captured = pence(booking.get("captured_booking_amount", booking.get("total_fare")) or 0)
     if paid and 0 < captured <= total:
         record_payment(conn, invoice_id, "payment", captured, "Booking payment captured", "booking:" + booking["id"])

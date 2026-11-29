@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+__pycache__
+*.pyc
+*.pyo
+tests/
+test_*.py
+macos/
+README.md
+INTEGRATION-ACTIVATION.md

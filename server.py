@@ -22,6 +22,7 @@ import threading
 import smtplib
 import ssl
 import base64
+import gzip
 import hashlib
 import hmac
 import html
@@ -32,6 +33,7 @@ import urllib.error
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -1817,8 +1819,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
     def send_json(self, data, status_code=200, *, cache_control=None):
         body = json.dumps(data, default=str).encode("utf-8")
+        headers = getattr(self, "headers", None)
+        use_gzip = len(body) > 512 and headers and "gzip" in (headers.get("Accept-Encoding") or "").lower()
+        if use_gzip:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(body)))
         if cache_control:
             self.send_header("Cache-Control", cache_control)
@@ -1909,8 +1918,20 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         try:
             with open(target, "rb") as f:
                 content = f.read()
+            headers = getattr(self, "headers", None)
+            use_gzip = (
+                ext in (".html", ".js", ".css", ".json", ".svg", ".txt", ".xml")
+                and len(content) > 1024
+                and headers
+                and "gzip" in (headers.get("Accept-Encoding") or "").lower()
+            )
+            if use_gzip:
+                content = gzip.compress(content, compresslevel=5)
             self.send_response(200)
             self.send_header("Content-Type", mime)
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(content)))
             self.send_header("Access-Control-Allow-Origin", "*")
             if ext in (".png", ".webp", ".jpg", ".svg", ".ico"):
@@ -3139,12 +3160,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         cursor = conn.cursor()
         cursor.execute("""
             SELECT b.*,
+                   COALESCE(i.id, cib.invoice_id) AS invoice_id,
                    c.name as chauffeur_name, c.call_sign AS chauffeur_call_sign, c.phone as chauffeur_phone,
                    COALESCE(b.assigned_vehicle_model, c.vehicle_model) AS vehicle_model,
                COALESCE(b.assigned_vehicle_plate, c.license_plate) AS license_plate, c.rating as chauffeur_rating,
                    c.lat as chauffeur_lat, c.lng as chauffeur_lng
             FROM bookings b
             LEFT JOIN chauffeurs c ON b.chauffeur_id = c.id
+            LEFT JOIN invoices i ON i.booking_id = b.id
+            LEFT JOIN corporate_invoice_bookings cib ON cib.booking_id = b.id
             ORDER BY b.created_at DESC
         """)
         bookings = [dict(r) for r in cursor.fetchall()]
@@ -3189,12 +3213,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         sql = """
         SELECT b.*,
+               COALESCE(i.id, cib.invoice_id) AS invoice_id,
                c.name as chauffeur_name, c.call_sign AS chauffeur_call_sign, c.phone as chauffeur_phone,
                COALESCE(b.assigned_vehicle_model, c.vehicle_model) AS vehicle_model,
                COALESCE(b.assigned_vehicle_plate, c.license_plate) AS license_plate, c.rating as chauffeur_rating,
                c.lat as chauffeur_lat, c.lng as chauffeur_lng
         FROM bookings b
         LEFT JOIN chauffeurs c ON b.chauffeur_id = c.id
+        LEFT JOIN invoices i ON i.booking_id = b.id
+        LEFT JOIN corporate_invoice_bookings cib ON cib.booking_id = b.id
         """
         params = []
         if status_filter != "ALL":
@@ -3388,9 +3415,27 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         if dispatch:
             required.remove("customer_phone")
             payload["customer_phone"] = payload.get("customer_phone") or ""
+            if not send_confirmation:
+                required.remove("customer_email")
+                payload["customer_email"] = str(payload.get("customer_email") or "").strip()
         for field in required:
             if not payload.get(field):
                 self.send_json({"error": f"Missing required field: {field}"}, 400)
+                return
+
+        manual_net_pence = None
+        if dispatch and (payload.get("manual_price_enabled") is True or payload.get("manual_net_fare") not in (None, "")):
+            raw_manual = payload.get("manual_net_fare")
+            if raw_manual in (None, ""):
+                self.send_json({"error": "Enter a manual price before VAT."}, 400)
+                return
+            try:
+                manual_net_pence = dispatch_invoices.pence(raw_manual)
+            except ValueError:
+                self.send_json({"error": "Enter a valid manual price before VAT."}, 400)
+                return
+            if manual_net_pence <= 0:
+                self.send_json({"error": "Manual price before VAT must be greater than £0.00."}, 400)
                 return
 
         try:
@@ -3400,7 +3445,13 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             return
         verified_quote = None
         route_priced = quote_service.requires_base_to_base_airport_pricing(payload["pickup_address"], payload["dropoff_address"])
-        if quote_service.enabled() or route_priced or stops or payload.get("service_type") == "Open hours chauffeur service":
+        if manual_net_pence is not None:
+            if payload.get("quote_token"):
+                try:
+                    verified_quote = quote_service.accept(payload, normalize_vehicle_tier)
+                except QuoteUnavailable:
+                    verified_quote = None
+        elif quote_service.enabled() or route_priced or stops or payload.get("service_type") == "Open hours chauffeur service":
             try:
                 verified_quote = quote_service.accept(payload, normalize_vehicle_tier)
             except QuoteUnavailable as error:
@@ -3424,7 +3475,32 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         detected_service = detect_service_type(payload["pickup_address"], payload["dropoff_address"], payload.get("service_type"))
         service_type = payload.get("service_type") or detected_service
         hours_booked = int(payload.get("hours_booked", payload.get("hours", 0)) or 0)
-        if verified_quote:
+        if manual_net_pence is not None:
+            if verified_quote:
+                distance_mi = verified_quote["distance_miles"]
+                duration_min = round(verified_quote["duration_minutes"])
+                pickup_lat, pickup_lng = (verified_quote["pickup_location"][k] for k in ("lat", "lng"))
+                dropoff_lat, dropoff_lng = (verified_quote["dropoff_location"][k] for k in ("lat", "lng"))
+            else:
+                pickup_lat = float(payload.get("pickup_lat", 51.5074 + (random.random() - 0.5) * 0.08))
+                pickup_lng = float(payload.get("pickup_lng", -0.1278 + (random.random() - 0.5) * 0.08))
+                dropoff_lat = float(payload.get("dropoff_lat", 51.4700 + (random.random() - 0.5) * 0.08))
+                dropoff_lng = float(payload.get("dropoff_lng", -0.4543 + (random.random() - 0.5) * 0.08))
+                dlat = (dropoff_lat - pickup_lat) * 69.0
+                dlng = (dropoff_lng - pickup_lng) * 43.0
+                calculated_dist = max(round(math.sqrt(dlat*dlat + dlng*dlng), 1), 3.0)
+                calculated_dur = int(calculated_dist * 2.4 + 10)
+                distance_mi = float(payload.get("estimated_distance_mi", calculated_dist))
+                duration_min = int(payload.get("estimated_duration_min", calculated_dur))
+            vat_pence = dispatch_invoices.rounded(Decimal(manual_net_pence) * Decimal("20") / Decimal("100"))
+            net_fare = manual_net_pence / 100.0
+            parking_fee = 0.0
+            dropoff_fee = 0.0
+            congestion_charge = 0.0
+            subtotal = net_fare
+            vat_amount = vat_pence / 100.0
+            total_fare = (manual_net_pence + vat_pence) / 100.0
+        elif verified_quote:
             subtotal = round(verified_quote["total_fare"] - verified_quote["vat_amount"], 2)
             net_fare = verified_quote["base_fare"]
             parking_fee = verified_quote["parking_fee"]
@@ -3779,12 +3855,16 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
             confirmation_ids.extend((cnf_email_id, cnf_sms_id))
 
+        action_note = "Booking created and confirmation email processed." if send_confirmation else "Booking created without sending confirmation."
+        if manual_net_pence is not None:
+            action_note += f" Manual price before VAT: £{net_fare:.2f} (+ £{vat_amount:.2f} VAT = £{total_fare:.2f})."
         self.log_booking_action(conn, booking_id, None, "BOOKING_CREATED",
                                 "Customer · " + payload["customer_name"] if source == "WEBSITE_GACHAUFFEURS" else "Dispatch account",
-                                "Booking created and confirmation email processed." if send_confirmation else "Booking created without sending confirmation.")
+                                action_note)
 
         saved_booking = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
         invoice_id, _ = dispatch_invoices.from_booking(conn, saved_booking, corporate_name=corporate_name)
+        invoice_number = dispatch_invoices.number(invoice_id)
 
         conn.commit()
         conn.close()
@@ -3804,6 +3884,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "vat_amount": vat_amount,
             "total_fare": total_fare,
             "fare_amount": net_fare,
+            "manual_price": manual_net_pence is not None,
             "service_type": service_type,
             "currency": "GBP",
             "distance_mi": distance_mi,
@@ -3819,6 +3900,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "confirmation_sent": send_success,
             "confirmations": confirmation_ids,
             "invoice_id": invoice_id,
+            "invoice_number": invoice_number,
             "delivery_note": delivery_note
         }
 
