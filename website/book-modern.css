@@ -10,6 +10,7 @@ body.ga-book-modern .enquiry-page {
 }
 body.ga-book-modern .booking-header-area {
   max-width: 1180px !important;
+  width: 100%;
   margin: 0 auto 28px !important;
   text-align: left !important;
   display: flex;
@@ -27,6 +28,7 @@ body.ga-book-modern .booking-header-area h1 {
 }
 body.ga-book-modern #ga-chauffeur-booking-widget {
   max-width: 1180px !important;
+  width: 100%;
   margin: 0 auto !important;
   background: transparent !important;
   border: 0 !important;
@@ -45,9 +47,12 @@ body.ga-book-modern .step-indicator {
 }
 body.ga-book-modern .booking-step-panel[data-step="1"] .ga-step1-grid {
   display: grid;
-  grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
+  grid-template-columns: minmax(340px, 430px) minmax(0, 1fr);
   gap: 24px;
   align-items: stretch;
+}
+body.ga-book-modern .booking-step-panel[data-step="1"] .ga-step1-grid > * {
+  min-width: 0;
 }
 body.ga-book-modern .ga-panel-card {
   background: #ffffff;
