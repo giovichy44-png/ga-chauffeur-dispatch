@@ -202,25 +202,74 @@ function fill(target, values) {
   target.querySelector('input:not([type=hidden])')?.focus();
 }
 
+function updateLineMoveButtons() {
+  const rows = Array.from($('lines').children);
+  rows.forEach((row, idx) => {
+    const up = row.querySelector('.move-up');
+    const down = row.querySelector('.move-down');
+    if (up) up.disabled = idx === 0;
+    if (down) down.disabled = idx === rows.length - 1;
+  });
+}
+
 function addLine(values = {}) {
   if ($('lines').children.length >= 50) throw Error('This invoice already has 50 line items.');
   const row = $('line-template').content.firstElementChild.cloneNode(true);
   row.querySelector('[name=description]').value = values.description ?? '';
   row.querySelector('[name=quantity]').value = values.quantity ?? '1';
   row.querySelector('[name=unit_price]').value = values.unit_pence == null ? '' : (values.unit_pence / 100).toFixed(2);
-  row.querySelector('button').onclick = () => {
+  row.querySelector('.move-up').onclick = () => {
+    if (row.previousElementSibling) {
+      $('lines').insertBefore(row, row.previousElementSibling);
+      updateLineMoveButtons();
+    }
+  };
+  row.querySelector('.move-down').onclick = () => {
+    if (row.nextElementSibling) {
+      $('lines').insertBefore(row.nextElementSibling, row);
+      updateLineMoveButtons();
+    }
+  };
+  row.querySelector('.remove').onclick = () => {
     row.remove();
     if (!$('lines').children.length) addLine();
+    updateLineMoveButtons();
     updateTotal();
   };
   $('lines').append(row);
+  updateLineMoveButtons();
   return row;
 }
 
 function lines() {
   return Array.from($('lines').children, row => Object.fromEntries(
-    Array.from(row.querySelectorAll('input'), input => [input.name, input.value])
+    Array.from(row.querySelectorAll('textarea, input'), input => [input.name, input.value])
   ));
+}
+
+function extractLineDateKey(description) {
+  const match = String(description || '').match(/(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2}))?/);
+  if (!match) return null;
+  const [, dd, mm, yyyy, hh = '00', mi = '00'] = match;
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+}
+
+function sortLinesByDate() {
+  const container = $('lines');
+  const rows = Array.from(container.children).map((row, idx) => ({
+    row,
+    idx,
+    key: extractLineDateKey(row.querySelector('[name=description]')?.value)
+  }));
+  rows.sort((a, b) => {
+    if (a.key && b.key) return a.key.localeCompare(b.key) || (a.idx - b.idx);
+    if (a.key) return -1;
+    if (b.key) return 1;
+    return a.idx - b.idx;
+  });
+  rows.forEach(item => container.append(item.row));
+  updateLineMoveButtons();
+  notice('Line items sorted by date. Click Save and view PDF to save the new order.');
 }
 
 function updateTotal() {
@@ -288,9 +337,10 @@ $('client-sort').onchange = renderClients;
 $('show-deleted-clients').onchange = renderClients;
 form.oninput = updateTotal;
 $('add-line').onclick = () => {
-  try { addLine().querySelector('input').focus(); updateTotal(); }
+  try { addLine().querySelector('textarea, input').focus(); updateTotal(); }
   catch (error) { notice(error.message); }
 };
+$('sort-lines-date').onclick = sortLinesByDate;
 $('catalog').onchange = event => {
   const item = state.invoice_items.find(row => String(row.id) === event.target.value);
   try {

@@ -1119,6 +1119,8 @@ function openEditBookingModal(bookingId) {
   document.getElementById('eb-fare').value = Number(b.fare_amount ?? 0).toFixed(2);
   document.getElementById('eb-waiting').value = Number(b.waiting_fee ?? 0).toFixed(2);
   document.getElementById('eb-extra-stops').value = Number(b.extra_stops_fee ?? 0).toFixed(2);
+  const ebVat = document.getElementById('eb-include-vat');
+  if (ebVat) ebVat.checked = Number(b.vat_amount || 0) > 0 || Number(b.fare_amount || 0) === 0;
   document.getElementById('eb-notes').value = b.special_requests || '';
   const emailLower = String(b.customer_email || '').trim().toLowerCase();
   const existingCorp = (App.corporateAccounts || []).find(a => a.email === emailLower);
@@ -1175,6 +1177,7 @@ async function submitEditBooking(e) {
     fare_amount: parseFloat(document.getElementById('eb-fare').value || 165.0),
     waiting_fee: document.getElementById('eb-waiting').value || '0',
     extra_stops_fee: document.getElementById('eb-extra-stops').value || '0',
+    include_vat: document.getElementById('eb-include-vat') ? document.getElementById('eb-include-vat').checked : true,
     special_requests: document.getElementById('eb-notes').value,
     add_corporate_account: addCorp,
     corporate_company_name: (document.getElementById('eb-corporate-company')?.value || '').trim()
@@ -2343,10 +2346,15 @@ function initForm() {
   }
 
   const manualPriceToggle = document.getElementById('f-manual-price-enabled');
+  const includeVatToggle = document.getElementById('f-include-vat');
   const manualPriceWrap = document.getElementById('wrap-manual-price');
   const manualPriceInput = document.getElementById('f-manual-price');
   const manualPriceBreakdown = document.getElementById('manual-price-breakdown');
   const openInvoiceAfter = document.getElementById('f-open-invoice-after');
+
+  function isIncludeVat() {
+    return !includeVatToggle || includeVatToggle.checked;
+  }
 
   function parseManualPricing() {
     if (!manualPriceToggle || !manualPriceToggle.checked) return null;
@@ -2356,10 +2364,11 @@ function initForm() {
       return { valid: false };
     }
     const netPence = Math.round(num * 100);
-    const vatPence = Math.round(netPence * 20 / 100);
+    const vatPence = isIncludeVat() ? Math.round(netPence * 20 / 100) : 0;
     const totalPence = netPence + vatPence;
     return {
       valid: true,
+      includeVat: isIncludeVat(),
       net: (netPence / 100).toFixed(2),
       vat: (vatPence / 100).toFixed(2),
       total: (totalPence / 100).toFixed(2)
@@ -2379,6 +2388,9 @@ function initForm() {
       if (manualPriceToggle.checked && manualPriceInput) manualPriceInput.focus();
     });
   }
+  if (includeVatToggle) {
+    includeVatToggle.addEventListener('change', updatePricePreview);
+  }
   if (manualPriceInput) {
     manualPriceInput.addEventListener('input', updatePricePreview);
   }
@@ -2386,6 +2398,7 @@ function initForm() {
   form.addEventListener('duplicate-booking', ({detail: booking}) => {
     form.reset();
     if (manualPriceToggle) manualPriceToggle.checked = false;
+    if (includeVatToggle) includeVatToggle.checked = Number(booking.vat_amount || 0) > 0 || Number(booking.fare_amount || 0) === 0;
     if (manualPriceWrap) manualPriceWrap.style.display = 'none';
     if (manualPriceInput) {
       manualPriceInput.value = '';
@@ -2423,17 +2436,18 @@ function initForm() {
     const total = document.getElementById('calc-fare-total');
     const sub = document.getElementById('calc-fare-sub');
     const title = document.getElementById('fare-service-title');
+    const addVat = isIncludeVat();
     const manual = parseManualPricing();
     if (manual) {
       title.textContent = 'MANUAL PRICE · ' + spec.service;
       if (!manual.valid) {
         total.textContent = 'Enter price';
-        sub.textContent = 'Enter net price before 20% VAT below';
-        if (manualPriceBreakdown) manualPriceBreakdown.textContent = 'Enter the net price before 20% VAT.';
+        sub.textContent = addVat ? 'Enter net price before 20% VAT below' : 'Enter price (No VAT) below';
+        if (manualPriceBreakdown) manualPriceBreakdown.textContent = addVat ? 'Enter the net price before 20% VAT.' : 'No VAT will be added (0%).';
       } else {
         total.textContent = `£${manual.total}`;
-        sub.textContent = `Manual £${manual.net} + £${manual.vat} VAT (20%)`;
-        if (manualPriceBreakdown) manualPriceBreakdown.textContent = `VAT (20%): £${manual.vat} · Total: £${manual.total}`;
+        sub.textContent = addVat ? `Manual £${manual.net} + £${manual.vat} VAT (20%)` : `Manual £${manual.net} · No VAT (0%)`;
+        if (manualPriceBreakdown) manualPriceBreakdown.textContent = addVat ? `VAT (20%): £${manual.vat} · Total: £${manual.total}` : `No VAT (0%) · Total: £${manual.total}`;
       }
       return;
     }
@@ -2457,10 +2471,12 @@ function initForm() {
       const quote = await response.json();
       if (!response.ok) throw Error(quote.error);
       if (id !== previewRequest) return;
-      total.textContent = `£${quote.total_fare.toFixed(2)}`;
+      const shownTotal = addVat ? quote.total_fare : Math.max(0, quote.total_fare - (quote.vat_amount || 0));
+      total.textContent = `£${shownTotal.toFixed(2)}`;
+      const vatText = addVat ? `includes £${quote.vat_amount.toFixed(2)} VAT` : 'No VAT (0%)';
       sub.textContent = quote.billable_hours
-        ? `${quote.billable_hours} billable hours · ${quote.included_miles} miles included · ${quote.excess_miles} excess miles · includes £${quote.vat_amount.toFixed(2)} VAT`
-        : `Includes £${quote.vat_amount.toFixed(2)} VAT`;
+        ? `${quote.billable_hours} billable hours · ${quote.included_miles} miles included · ${quote.excess_miles} excess miles · ${vatText}`
+        : (addVat ? `Includes £${quote.vat_amount.toFixed(2)} VAT` : 'No VAT (0% — VAT excluded)');
       title.textContent = quote.service_label;
     } catch (error) {
       if (id !== previewRequest) return;
@@ -2487,9 +2503,10 @@ function initForm() {
         if (emailInput) emailInput.focus();
         return;
       }
+      const addVat = isIncludeVat();
       const manual = parseManualPricing();
       if (manual && !manual.valid) {
-        alert('Please enter a valid manual price before VAT (greater than £0.00).');
+        alert('Please enter a valid manual price (greater than £0.00).');
         if (manualPriceInput) manualPriceInput.focus();
         return;
       }
@@ -2519,6 +2536,7 @@ function initForm() {
         special_requests: document.getElementById('f-notes').value || '',
         test_no_charge: document.getElementById('f-test-no-charge') ? document.getElementById('f-test-no-charge').checked : false,
         send_confirmation: sendConfirmation,
+        include_vat: addVat,
         corporate_invoice_name: document.getElementById('f-corporate-invoice-name').value.trim(),
         source: 'DISPATCH_PORTAL'
       };
@@ -2529,7 +2547,10 @@ function initForm() {
 
       try {
         if (manual) {
-          if (!confirm(`Manual price: £${manual.net} before VAT + £${manual.vat} VAT (20%) = £${manual.total} total. Create this booking and draft invoice?`)) {
+          const confirmMsg = addVat
+            ? `Manual price: £${manual.net} + £${manual.vat} VAT (20%) = £${manual.total} total. Create this booking and draft invoice?`
+            : `Manual price: £${manual.net} (No VAT). Create this booking and draft invoice?`;
+          if (!confirm(confirmMsg)) {
             submitBtn.disabled = false;
             submitBtn.textContent = 'Create booking ↗';
             return;
@@ -2540,7 +2561,9 @@ function initForm() {
             const spec={pickup:payload.pickup_address,dropoff:payload.dropoff_address,vehicle:payload.vehicle_class,service:payload.service_type,hours:payload.hours_booked,stops:JSON.stringify(payload.stops)};
             const qr=await fetch('/api/route-quote?'+new URLSearchParams(spec));const q=await qr.json();
             if(!qr.ok)throw Error(q.error||'Unable to verify route.');
-            if(!confirm(payload.service_type.startsWith('Open hours') ? 'Create this open-hours booking with billing after the journey?' : 'Verified journey total: £'+q.total_fare.toFixed(2)+'. Create this booking?')){submitBtn.disabled=false;submitBtn.textContent='Create booking ↗';return;}
+            const confirmTotal = addVat ? q.total_fare : Math.max(0, q.total_fare - (q.vat_amount || 0));
+            const vatSuffix = addVat ? '' : ' (No VAT)';
+            if(!confirm(payload.service_type.startsWith('Open hours') ? 'Create this open-hours booking with billing after the journey?' : 'Verified journey total: £'+confirmTotal.toFixed(2)+vatSuffix+'. Create this booking?')){submitBtn.disabled=false;submitBtn.textContent='Create booking ↗';return;}
             payload.quote_token=q.quote_token;
           }
         }

@@ -10,8 +10,8 @@
 <link rel="manifest" href="/invoices-app.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/invoices-icon-180.png?v=classic-ga">
 <link rel="icon" type="image/png" href="/invoices-icon-192.png?v=classic-ga">
-<link rel="stylesheet" href="/invoices.css?v=4">
-<script defer src="/invoices.js?v=9"></script>
+<link rel="stylesheet" href="/invoices.css?v=5">
+<script defer src="/invoices.js?v=10"></script>
 </head>
 <body>
 <header>
@@ -107,6 +107,7 @@
       <h3>Charges</h3>
       <div id="lines"></div>
       <div class="actions"><button id="add-line" type="button" class="secondary">Add line item</button>
+        <button id="sort-lines-date" type="button" class="secondary">Sort by date</button>
         <label class="catalog">Use saved item<select id="catalog"></select></label></div>
       <div class="fields"><label>Discount (£)<input name="discount" type="number" min="0" step="0.01" value="0"></label>
       <label class="check"><input id="include-vat" type="checkbox"> Include VAT</label>
@@ -121,10 +122,14 @@
   </section>
 </main>
 <template id="line-template"><div class="line">
-  <label>Description<input name="description" required maxlength="500"></label>
+  <label>Description<textarea name="description" rows="2" required maxlength="500"></textarea></label>
   <label>Quantity<input name="quantity" type="number" min="0.001" max="10000" step="0.001" value="1" required></label>
   <label>Rate (£)<input name="unit_price" type="number" min="0" max="1000000" step="0.01" required></label>
-  <button type="button" class="secondary remove" aria-label="Remove line item">Remove</button>
+  <div class="line-controls">
+    <button type="button" class="secondary move-btn move-up" aria-label="Move line item up" title="Move up">↑</button>
+    <button type="button" class="secondary move-btn move-down" aria-label="Move line item down" title="Move down">↓</button>
+    <button type="button" class="secondary remove" aria-label="Remove line item">Delete</button>
+  </div>
 </div></template>
 </body>
 </html>

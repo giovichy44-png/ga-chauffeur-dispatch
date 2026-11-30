@@ -421,19 +421,25 @@
                   <div style="font-size: 12px; color: var(--text-muted);" id="calc-fare-sub">£165.00 + £33.00 VAT (20%)</div>
                 </div>
               </div>
-              <div style="border-top: 1px solid var(--border); padding-top: 10px;">
-                <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
-                  <input type="checkbox" id="f-manual-price-enabled" style="width: 16px; height: 16px; accent-color: #c9b894;">
-                  <span><strong>Set manual price (before VAT)</strong></span>
-                </label>
-                <div id="wrap-manual-price" style="display: none; margin-top: 10px;">
+              <div style="border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 10px;">
+                <div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: center;">
+                  <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+                    <input type="checkbox" id="f-manual-price-enabled" style="width: 16px; height: 16px; accent-color: #c9b894;">
+                    <span><strong>Set manual price (before VAT)</strong></span>
+                  </label>
+                  <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+                    <input type="checkbox" id="f-include-vat" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
+                    <span><strong>Add VAT (20%)</strong></span>
+                  </label>
+                </div>
+                <div id="wrap-manual-price" style="display: none;">
                   <div class="form-group-grid two-col" style="gap: 10px; align-items: end;">
                     <div class="field" style="margin: 0;">
-                      <label for="f-manual-price">Manual Price Before VAT (£) *</label>
+                      <label for="f-manual-price">Manual Price (£) *</label>
                       <input type="number" id="f-manual-price" min="0.01" max="1000000" step="0.01" placeholder="e.g. 165.00" inputmode="decimal">
                     </div>
                     <div style="font-size: 12px; color: var(--gold-accent); padding-bottom: 8px;" id="manual-price-breakdown">
-                      Enter the net price before 20% VAT.
+                      Enter the net price before VAT.
                     </div>
                   </div>
                 </div>
@@ -725,6 +731,10 @@
           <label for="eb-waiting">Waiting charge (£, before VAT)<input id="eb-waiting" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
           <label for="eb-extra-stops">Extra stops charge (£, before VAT)<input id="eb-extra-stops" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
         </div>
+        <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+          <input type="checkbox" id="eb-include-vat" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
+          <span><strong>Include VAT (20%)</strong> on booking &amp; invoice</span>
+        </label>
         <div>
           <label style="font-size: 11px; color: var(--gold); text-transform: uppercase;">Special Requests / Notes</label>
           <input type="text" id="eb-notes" style="width: 100%; background: #0d1210; border: 1px solid var(--border); color: #fff; padding: 8px 10px; border-radius: 4px; font-size: 13px; margin-top: 3px;">
@@ -966,6 +976,6 @@
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
-  <script src="app.js?v=dispatch-corporate-2"></script>
+  <script src="app.js?v=dispatch-vat-toggle-1"></script>
 </body>
 </html>
