@@ -2334,11 +2334,10 @@ function initForm() {
     const dropoff = dInput.value.trim();
     const service = serviceSelect.value;
     const hourly = service === 'Hourly chauffeur service';
-    const timed = hourly || service === 'Point-to-point transfer';
-    const showDuration = Boolean(timed && pickup && dropoff);
+    const showDuration = Boolean(hourly && pickup);
     wrapHours.style.display = showDuration ? 'block' : 'none';
-    hoursSelect.options[0].disabled = hourly;
-    if (hourly && hoursSelect.value === '2') hoursSelect.value = '4';
+    if (hoursSelect.options[0]) hoursSelect.options[0].disabled = true;
+    if (hourly && (hoursSelect.value === '2' || !hoursSelect.value)) hoursSelect.value = '4';
     const duration = showDuration ? hoursSelect.value : '0';
     return {pickup, dropoff, vehicle: vSelect.value,
       service: duration === 'open' ? 'Open hours chauffeur service' : service,
