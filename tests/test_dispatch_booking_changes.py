@@ -390,3 +390,125 @@ class DispatchBookingChanges(unittest.TestCase):
             with db.get_connection() as conn:
                 server.delete_corporate_account(conn, email="sabri@jariholdings.co.uk")
             self.assertFalse(server.is_corporate_account_email("sabri@jariholdings.co.uk"))
+
+    def test_direct_point_to_point_airport_and_hourly_pricing(self):
+        # 1. Dylan's route: 1 Grosvenor Square W1K 4BN -> Four Seasons Hotel Hampshire (~48.8 mi)
+        # Direct point-to-point: min_fare + (one_way_miles * £3/mi), 0 included miles
+        p2p_s = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Point-to-point transfer",
+            pickup="1 Grosvenor Sq, London W1K 4BN, UK",
+            dropoff="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
+            hours=0,
+            distance_mi=48.8,
+        )
+        self.assertEqual(p2p_s["base_fare"], 311.40)
+        self.assertEqual(p2p_s["congestion_charge"], 18.0)
+        self.assertEqual(p2p_s["vat_amount"], 62.28)
+        self.assertEqual(p2p_s["total_fare"], 391.68)
+        self.assertEqual(p2p_s["included_miles"], 0.0)
+        self.assertEqual(p2p_s["billable_hours"], 0.0)
+
+        p2p_v = server.calculate_fare(
+            "mercedes_v_class",
+            service_type="Point-to-point transfer",
+            pickup="1 Grosvenor Sq, London W1K 4BN, UK",
+            dropoff="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
+            hours=0,
+            distance_mi=48.8,
+        )
+        self.assertEqual(p2p_v["base_fare"], 321.40)
+        self.assertEqual(p2p_v["total_fare"], 403.68)
+
+        p2p_rr = server.calculate_fare(
+            "range_rover_autobiography",
+            service_type="Point-to-point transfer",
+            pickup="1 Grosvenor Sq, London W1K 4BN, UK",
+            dropoff="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
+            hours=0,
+            distance_mi=48.8,
+        )
+        self.assertEqual(p2p_rr["base_fare"], 371.40)
+        self.assertEqual(p2p_rr["total_fare"], 463.68)
+
+        # Return journey (same route reversed) gives identical price!
+        p2p_return = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Point-to-point transfer",
+            pickup="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
+            dropoff="1 Grosvenor Sq, London W1K 4BN, UK",
+            hours=0,
+            distance_mi=48.8,
+        )
+        self.assertEqual(p2p_return["total_fare"], p2p_s["total_fare"])
+
+        # 2. Airport fixed tariffs stay intact (Heathrow £165, Gatwick £305)
+        lhr = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Airport arrival",
+            pickup="Heathrow Terminal 5, Hounslow TW6 2GA, UK",
+            dropoff="Claridge's, Brook St, Mayfair, London W1K 4HR",
+            hours=0,
+            distance_mi=17.0,
+        )
+        self.assertEqual(lhr["base_fare"], 165.0)
+        self.assertEqual(lhr["parking_fee"], 15.0)
+        self.assertEqual(lhr["congestion_charge"], 18.0)
+
+        lgw = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Airport arrival",
+            pickup="London Gatwick Airport South Terminal, RH6 0NP",
+            dropoff="Claridge's, Brook St, Mayfair, London W1K 4HR",
+            hours=0,
+            distance_mi=32.0,
+        )
+        self.assertEqual(lgw["base_fare"], 305.0)
+
+        # 3. Hourly chauffeur hire keeps 4h minimum & 10 miles/hr included
+        h4 = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Hourly chauffeur service",
+            pickup="1 Grosvenor Sq, London W1K 4BN, UK",
+            dropoff="As directed",
+            hours=4,
+            distance_mi=35.0,
+        )
+        self.assertEqual(h4["base_fare"], 340.0)
+        self.assertEqual(h4["included_miles"], 40.0)
+        self.assertEqual(h4["excess_miles"], 0.0)
+
+        h4_excess = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Hourly chauffeur service",
+            pickup="1 Grosvenor Sq, London W1K 4BN, UK",
+            dropoff="Windsor Castle, Windsor SL4 1NJ",
+            hours=4,
+            distance_mi=25.0,
+            base_to_base_miles=55.0,
+        )
+        self.assertEqual(h4_excess["base_fare"], 385.0)  # £340 + 15 * £3
+        self.assertEqual(h4_excess["included_miles"], 40.0)
+        self.assertEqual(h4_excess["excess_miles"], 15.0)
+
+        h10 = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Hourly chauffeur service",
+            pickup="Mayfair, London W1K",
+            dropoff="As directed",
+            hours=10,
+            distance_mi=70.0,
+        )
+        self.assertEqual(h10["base_fare"], 850.0)
+        self.assertEqual(h10["included_miles"], 80.0)
+
+        h12 = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Hourly chauffeur service",
+            pickup="Mayfair, London W1K",
+            dropoff="As directed",
+            hours=12,
+            distance_mi=90.0,
+        )
+        self.assertEqual(h12["base_fare"], 960.0)
+        self.assertEqual(h12["included_miles"], 100.0)

@@ -1149,7 +1149,7 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
     - Heathrow / London City Airport: S-Class £165 + VAT, V-Class £175 + VAT, Range Rover £225 + VAT
     - Gatwick / Luton / Stansted / Farnborough: S-Class £305 + VAT, V-Class £315 + VAT, Range Rover £405 + VAT
     - Hourly: S-Class £85/hr (min 4 hrs = £340 + VAT), V-Class £95/hr (min 4 hrs = £380 + VAT), Range Rover £115/hr (min 4 hrs = £460 + VAT), 10 miles/hr included
-    - Point-to-point: calculated base-to-base from Hyde Park Corner through the itinerary and back to Hyde Park Corner; 10 miles per hour included, £4/mile thereafter.
+    - Direct point-to-point transfer: vehicle minimum (£165 / £175 / £225) + £3/one-way mile (0 included miles).
     - Airport Parking & Meet/Greet: £15.00 (added automatically for airport collections)
     - Airport Drop-off Charge: £7.00 (added automatically for Heathrow / Airport departures)
     - London Congestion Charge: £18.00 (added automatically if pickup or dropoff is in Congestion Charge zone)
@@ -1171,13 +1171,7 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
     if final_type == "Open hours chauffeur service":
         net_fare = 0.0
         service_label = "Open hours"
-    elif final_type == "Point-to-point transfer" and hours_int == 2:
-        billable_hours = 2.0
-        included_miles = 20.0
-        excess_miles = round(max(0.0, float(distance_mi) - included_miles), 2)
-        net_fare = billable_hours * cfg["hourly_rate"] + excess_miles * cfg["excess_mile_rate"]
-        service_label = "Point-to-point transfer (2 hours)"
-    elif "hourly" in final_type.lower() or hours_int > 0:
+    elif "hourly" in final_type.lower() or hours_int >= 4:
         h = max(4, hours_int if hours_int > 0 else 4)
         billable_hours = float(h)
         if h == 10:
@@ -1208,14 +1202,21 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
         elif not route_priced and any(kw in text for kw in ("airport", "terminal", "fbo")):
             net_fare = cfg["heathrow_rate"]
             service_label = "Airport Transfer"
-        else:
-            # Point-to-point calculated base-to-base (Hyde Park Corner -> Pickup -> Drop-off -> Hyde Park Corner)
-            # 10 miles per hour of hire time included; £4/mile thereafter
+        elif route_priced:
+            # Gatwick-area to/from another airport: base-to-base time & mileage
             billable_hours = round(max(2.0, b2b_mins / 60.0), 2)
             included_miles = round(billable_hours * 10.0, 2)
             excess_miles = round(max(0.0, b2b_miles - included_miles), 2)
             net_fare = (billable_hours * cfg["hourly_rate"]) + (excess_miles * cfg["excess_mile_rate"])
-            service_label = "Airport Transfer · Time and Mileage" if route_priced else "Point-to-Point Transfer"
+            service_label = "Airport Transfer · Time and Mileage"
+        else:
+            # Direct Point-to-Point Transfer: Vehicle minimum (£165 S / £175 V / £225 RR) + £3/mile one-way (0 included miles)
+            one_way_miles = round(max(0.0, float(distance_mi or 0.0)), 2)
+            billable_hours = 0.0
+            included_miles = 0.0
+            excess_miles = one_way_miles
+            net_fare = cfg["min_fare"] + (one_way_miles * cfg["excess_mile_rate"])
+            service_label = "Point-to-Point Transfer"
 
     net_fare = round(net_fare, 2)
 
