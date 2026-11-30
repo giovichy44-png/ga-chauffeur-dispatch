@@ -306,7 +306,46 @@ class DispatchBookingChanges(unittest.TestCase):
                 )
                 self.assertEqual(dec_inv["total_pence"], expected_total)
 
-            # 5. A booking in the NEXT month (2027-01) starts a separate January draft invoice
+            # 5. Manual edit (e.g. reorder/delete) keeps adding new jobs to the SAME open draft until sent!
+            with db.get_connection() as conn:
+                inv_row = conn.execute("SELECT * FROM invoices WHERE id=?", (dec_invoice_id,)).fetchone()
+                items = dispatch_invoices.json.loads(inv_row["items"])
+                before_count = len(items)
+                self.assertGreaterEqual(before_count, 3)
+                # Reorder: move last item to first, and save as manually edited
+                reordered = [items[-1], *items[:-1]]
+                dispatch_invoices.manual_invoice(conn, {
+                    "id": dec_invoice_id,
+                    "client_id": inv_row["client_id"],
+                    "issued": inv_row["issued"],
+                    "terms_days": "7",
+                    "items": [{"description": i["description"], "quantity": i["quantity"], "unit_price": f"{i['unit_pence']/100:.2f}"} for i in reordered],
+                    "discount": "0",
+                    "vat_percent": "20",
+                    "comments": "Custom order",
+                })
+
+            handler.send_json.reset_mock()
+            handler.handle_create_booking({
+                "source": "WEBSITE_GACHAUFFEURS",
+                "customer_name": "Sabri Jari",
+                "customer_phone": "+44 7700 900111",
+                "customer_email": "sabri@jariholdings.co.uk",
+                "pickup_address": "Mayfair, London",
+                "dropoff_address": "Heathrow T5",
+                "pickup_datetime": "2026-12-02 09:00",
+                "vehicle_class": "mercedes_s_class",
+            })
+            fourth_body, fourth_status = handler.send_json.call_args.args
+            self.assertEqual(fourth_status, 201)
+            self.assertEqual(fourth_body["booking"]["invoice_id"], dec_invoice_id)
+            with db.get_connection() as conn:
+                after_append = conn.execute("SELECT items, comments FROM invoices WHERE id=?", (dec_invoice_id,)).fetchone()
+                self.assertGreater(len(dispatch_invoices.json.loads(after_append["items"])), before_count)
+                self.assertEqual(after_append["comments"], "Custom order")
+                # Mark invoice as sent -> next booking starts a brand new draft invoice!
+                conn.execute("UPDATE invoices SET delivery='sent' WHERE id=?", (dec_invoice_id,))
+
             handler.send_json.reset_mock()
             handler.handle_create_booking({
                 "source": "WEBSITE_GACHAUFFEURS",
@@ -322,7 +361,32 @@ class DispatchBookingChanges(unittest.TestCase):
             self.assertEqual(jan_status, 201)
             self.assertNotEqual(jan_body["booking"]["invoice_id"], dec_invoice_id)
 
-            # 6. Removing the corporate account disables future bypass
+            # 6. Dispatch include_vat=False creates booking & invoice with £0.00 VAT
+            handler.send_json.reset_mock()
+            handler.handle_create_booking({
+                "source": "DISPATCH_PORTAL",
+                "customer_name": "No VAT Client",
+                "customer_email": "novat@example.invalid",
+                "pickup_address": "Mayfair, London",
+                "dropoff_address": "Heathrow T5",
+                "pickup_datetime": "2026-12-19 11:00",
+                "vehicle_class": "mercedes_s_class",
+                "manual_price_enabled": True,
+                "manual_net_fare": "200.00",
+                "include_vat": False,
+            })
+            nv_body, nv_status = handler.send_json.call_args.args
+            self.assertEqual(nv_status, 201)
+            self.assertEqual(nv_body["booking"]["vat_amount"], 0.0)
+            self.assertEqual(nv_body["booking"]["total_fare"], 200.0)
+            with db.get_connection() as conn:
+                nv_inv = conn.execute("SELECT vat_pence, vat_percent, total_pence, delivery FROM invoices WHERE id=?", (nv_body["booking"]["invoice_id"],)).fetchone()
+                self.assertEqual(nv_inv["vat_pence"], 0)
+                self.assertEqual(nv_inv["vat_percent"], "")
+                self.assertEqual(nv_inv["total_pence"], 20000)
+                self.assertEqual(nv_inv["delivery"], "draft")
+
+            # 7. Removing the corporate account disables future bypass
             with db.get_connection() as conn:
                 server.delete_corporate_account(conn, email="sabri@jariholdings.co.uk")
             self.assertFalse(server.is_corporate_account_email("sabri@jariholdings.co.uk"))

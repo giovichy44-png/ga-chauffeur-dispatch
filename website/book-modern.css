@@ -1,0 +1,168 @@
+/* Modern two-column luxury booking page layout (Codex design + live GA Dispatch/Stripe wiring) */
+body.ga-book-modern {
+  background: #f7f6f2;
+  color: #202726;
+}
+body.ga-book-modern .enquiry-page {
+  background: #f7f6f2 !important;
+  padding: 42px 5% 80px !important;
+}
+body.ga-book-modern .booking-header-area {
+  max-width: 1180px !important;
+  margin: 0 auto 28px !important;
+  text-align: left !important;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+body.ga-book-modern .booking-header-area h1 {
+  font-family: Georgia, serif;
+  font-size: clamp(34px, 4vw, 50px);
+  color: #17201b;
+  margin: 0 0 8px;
+  line-height: 1.08;
+}
+body.ga-book-modern #ga-chauffeur-booking-widget {
+  max-width: 1180px !important;
+  margin: 0 auto !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+}
+body.ga-book-modern .booking-steps-bar {
+  background: #ffffff;
+  border: 1px solid #e0e2da !important;
+  border-radius: 6px;
+  padding: 12px !important;
+  margin-bottom: 24px !important;
+}
+body.ga-book-modern .step-indicator {
+  border-radius: 4px !important;
+}
+body.ga-book-modern .booking-step-panel[data-step="1"] .ga-step1-grid {
+  display: grid;
+  grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
+  gap: 24px;
+  align-items: stretch;
+}
+body.ga-book-modern .ga-panel-card {
+  background: #ffffff;
+  border: 1px solid #e0e2da;
+  border-radius: 6px;
+  padding: 28px;
+}
+body.ga-book-modern .ga-map-card {
+  background: #e3e7df;
+  border: 1px solid #d6dcd3;
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 560px;
+}
+body.ga-book-modern .ga-map-card #booking-route-card {
+  margin: 0 !important;
+  border: 0 !important;
+  border-bottom: 1px solid #e0e2da !important;
+  border-radius: 0 !important;
+  background: #ffffff !important;
+  padding: 16px 20px !important;
+}
+body.ga-book-modern .ga-map-card #booking-map {
+  margin: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  flex: 1;
+  min-height: 440px;
+  height: auto !important;
+}
+body.ga-book-modern .ga-map-foot {
+  padding: 12px 18px;
+  font-size: 11px;
+  color: #5a635d;
+  background: #f0f1eb;
+  border-top: 1px solid #d6dcd3;
+}
+body.ga-book-modern .ga-chips-grid {
+  background: #f2f1ec;
+  padding: 5px;
+  border-radius: 4px;
+  gap: 5px !important;
+}
+body.ga-book-modern .ga-service-chip {
+  border-radius: 3px !important;
+  font-size: 12px !important;
+  padding: 10px 8px !important;
+}
+body.ga-book-modern .ga-gold-cta {
+  background: #cdbb94 !important;
+  color: #17201b !important;
+  border: 1px solid #cdbb94 !important;
+  font-weight: 700 !important;
+  border-radius: 4px !important;
+  box-shadow: none !important;
+}
+body.ga-book-modern .ga-gold-cta:hover {
+  background: #e0cfab !important;
+}
+/* Step 2: 3-column Our Fleet horizontal grid */
+body.ga-book-modern .ga-vehicle-cards-list {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 20px !important;
+  margin-bottom: 24px !important;
+}
+body.ga-book-modern .ga-vehicle-card {
+  display: flex !important;
+  flex-direction: column !important;
+  padding: 0 !important;
+  border-radius: 4px !important;
+  border: 1px solid #dce0d7 !important;
+  overflow: hidden;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+body.ga-book-modern .ga-vehicle-card img {
+  width: 100% !important;
+  height: 210px !important;
+  object-fit: contain !important;
+  background: #ffffff !important;
+  padding: 14px;
+  border-bottom: 1px solid #ecece6;
+}
+body.ga-book-modern .ga-vehicle-card > div:nth-child(2) {
+  padding: 20px 22px 8px;
+  flex: 1;
+}
+body.ga-book-modern .ga-vehicle-card > div:nth-child(3) {
+  padding: 12px 22px 22px;
+  text-align: left !important;
+  border-top: 1px solid #ecece6;
+  margin-top: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+body.ga-book-modern #price-sclass,
+body.ga-book-modern #price-vclass,
+body.ga-book-modern #price-rr,
+body.ga-book-modern #review-total-fare {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+@media (max-width: 960px) {
+  body.ga-book-modern .booking-step-panel[data-step="1"] .ga-step1-grid {
+    grid-template-columns: 1fr;
+  }
+  body.ga-book-modern .ga-map-card {
+    min-height: 400px;
+  }
+  body.ga-book-modern .ga-map-card #booking-map {
+    min-height: 320px;
+  }
+  body.ga-book-modern .ga-vehicle-cards-list {
+    grid-template-columns: 1fr !important;
+  }
+}

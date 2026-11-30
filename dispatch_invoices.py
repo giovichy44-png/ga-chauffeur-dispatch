@@ -329,18 +329,24 @@ def booking_invoice_items(booking):
     return items
 
 
+def corporate_booking_items(booking):
+    req = (booking.get("special_requests") or "").strip()[:160]
+    items = []
+    for idx, item in enumerate(booking_invoice_items(booking)):
+        desc = f"{booking['confirmation_code']} · {item['description']}"
+        if idx == 0 and req:
+            desc += f"\nRequests: {req}"
+        items.append({**item, "description": desc})
+    return items
+
+
 def refresh_corporate_invoice(conn, invoice_id):
     rows = conn.execute("""SELECT b.* FROM bookings b JOIN corporate_invoice_bookings l ON l.booking_id=b.id
         WHERE l.invoice_id=? AND b.status NOT IN ('DELETED','CANCELLED') ORDER BY b.pickup_datetime,b.id""", (invoice_id,)).fetchall()
     bookings = [dict(row) for row in rows]
     items = []
     for booking in bookings:
-        req = (booking.get("special_requests") or "").strip()[:160]
-        for idx, item in enumerate(booking_invoice_items(booking)):
-            desc = f"{booking['confirmation_code']} · {item['description']}"
-            if idx == 0 and req:
-                desc += f"\nRequests: {req}"
-            items.append({**item, "description": desc})
+        items.extend(corporate_booking_items(booking))
     subtotal = sum(item["amount_pence"] for item in items)
     vat = sum(pence(booking.get("vat_amount") or 0) for booking in bookings)
     total = subtotal + vat
@@ -364,20 +370,42 @@ def corporate_invoice_for_booking(conn, booking, name):
         client_id = conn.execute("INSERT INTO invoice_clients(name,email) VALUES (?,?)",
                                  (name, email)).lastrowid
         client = conn.execute("SELECT * FROM invoice_clients WHERE id=?", (client_id,)).fetchone()
-    draft = conn.execute("""SELECT i.id FROM invoices i JOIN corporate_invoice_groups g ON g.invoice_id=i.id
-        WHERE i.client_id=? AND g.email=? AND g.period=? AND i.archived_at IS NULL
-        AND i.delivery IN ('draft','review') AND i.manually_edited=0 AND i.checkout_session IS NULL
-        AND NOT EXISTS (SELECT 1 FROM invoice_payments WHERE invoice_id=i.id) ORDER BY i.id DESC LIMIT 1""",
-        (client["id"], email.casefold(), period)).fetchone()
+    draft = conn.execute("""SELECT i.* FROM invoices i JOIN corporate_invoice_groups g ON g.invoice_id=i.id
+        WHERE lower(g.email)=lower(?) AND i.archived_at IS NULL
+        AND i.delivery IN ('draft','review','queued','failed') AND i.checkout_session IS NULL
+        AND NOT EXISTS (SELECT 1 FROM invoice_payments WHERE invoice_id=i.id)
+        ORDER BY CASE WHEN g.period=? THEN 0 ELSE 1 END, i.id DESC LIMIT 1""",
+        (email.casefold(), period)).fetchone()
     if draft:
         invoice_id = draft["id"]
-    else:
-        issued = today()
-        invoice_id = conn.execute("""INSERT INTO invoices(client_id,client_name,client_email,client_address,
-            issued,due,items,comments,discount_pence,vat_percent,vat_pence,subtotal_pence,total_pence,delivery)
-            VALUES (?,?,?,?,?,?,'[]','',0,'',0,0,0,'draft')""", (client["id"], client["name"], email,
-            client["address"], issued.isoformat(), (issued + timedelta(days=7)).isoformat())).lastrowid
-        conn.execute("INSERT INTO corporate_invoice_groups VALUES (?,?,?,?)", (invoice_id, name, email.casefold(), period))
+        inserted = conn.execute("INSERT OR IGNORE INTO corporate_invoice_bookings VALUES (?,?)", (booking["id"], invoice_id))
+        if draft["manually_edited"]:
+            if inserted.rowcount:
+                existing_items = json.loads(draft["items"] or "[]")
+                new_items = corporate_booking_items(booking)
+                merged_items = existing_items + new_items
+                subtotal = sum(item["amount_pence"] for item in merged_items)
+                discount = min(int(draft["discount_pence"] or 0), subtotal)
+                if draft["vat_percent"]:
+                    rate = decimal(draft["vat_percent"], "VAT rate", 100)
+                    vat = rounded(Decimal(subtotal - discount) * rate / 100)
+                else:
+                    vat = int(draft["vat_pence"] or 0) + pence(booking.get("vat_amount") or 0)
+                total = subtotal - discount + vat
+                conn.execute(
+                    "UPDATE invoices SET items=?, discount_pence=?, subtotal_pence=?, vat_pence=?, total_pence=? WHERE id=?",
+                    (json.dumps(merged_items), discount, subtotal, vat, total, invoice_id)
+                )
+        else:
+            refresh_corporate_invoice(conn, invoice_id)
+        return invoice_id, False
+
+    issued = today()
+    invoice_id = conn.execute("""INSERT INTO invoices(client_id,client_name,client_email,client_address,
+        issued,due,items,comments,discount_pence,vat_percent,vat_pence,subtotal_pence,total_pence,delivery)
+        VALUES (?,?,?,?,?,?,'[]','',0,'',0,0,0,'draft')""", (client["id"], client["name"], email,
+        client["address"], issued.isoformat(), (issued + timedelta(days=7)).isoformat())).lastrowid
+    conn.execute("INSERT INTO corporate_invoice_groups VALUES (?,?,?,?)", (invoice_id, name, email.casefold(), period))
     conn.execute("INSERT OR IGNORE INTO corporate_invoice_bookings VALUES (?,?)", (booking["id"], invoice_id))
     refresh_corporate_invoice(conn, invoice_id)
     return invoice_id, False

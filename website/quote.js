@@ -65,7 +65,7 @@ if (typeof document !== 'undefined') (() => {
         result.replaceChildren();line(q.service_label,'h3');line(money(q.total_fare),'h2');
         line('Journey: '+money(q.base_fare));
         if(q.base_to_base_miles && q.billable_hours && !/airport/i.test(q.service_label||'')){
-          line(`Base-to-base (Hyde Park Corner): ${Number(q.base_to_base_miles).toFixed(1)} miles · ${Number(q.billable_hours).toFixed(2).replace(/\.00$/,'')} hrs (${Number(q.included_miles||0).toFixed(0)} miles included, £4/mile thereafter)`);
+          line(`Base-to-base (Hyde Park Corner): ${Number(q.base_to_base_miles).toFixed(1)} miles · ${Number(q.billable_hours).toFixed(2).replace(/\.00$/,'')} hrs (${Number(q.included_miles||0).toFixed(0)} miles included, £3/mile thereafter)`);
         }
         if(q.parking_fee)line('Airport parking: '+money(q.parking_fee));
         if(q.dropoff_fee)line('Airport parking: '+money(q.dropoff_fee));
