@@ -917,7 +917,7 @@ VEHICLE_CONFIGS = {
         "outer_airports_rate": 305.0,  # Gatwick, Luton, Stansted, Farnborough, Biggin Hill
         "ten_hour_rate": 850.0,
         "twelve_hour_rate": 960.0,
-        "excess_mile_rate": 4.00,
+        "excess_mile_rate": 3.00,
         "min_fare": 165.0
     },
     "mercedes_v_class": {
@@ -934,7 +934,7 @@ VEHICLE_CONFIGS = {
         "outer_airports_rate": 315.0,  # Gatwick, Luton, Stansted, Farnborough, Biggin Hill
         "ten_hour_rate": 900.0,
         "twelve_hour_rate": 1080.0,
-        "excess_mile_rate": 4.00,
+        "excess_mile_rate": 3.00,
         "min_fare": 175.0
     },
     "range_rover_autobiography": {
@@ -951,7 +951,7 @@ VEHICLE_CONFIGS = {
         "outer_airports_rate": 405.0,  # Gatwick, Luton, Stansted, Farnborough, Biggin Hill
         "ten_hour_rate": 1150.0,
         "twelve_hour_rate": 1380.0,
-        "excess_mile_rate": 4.00,
+        "excess_mile_rate": 3.00,
         "min_fare": 225.0
     }
 }
@@ -3700,6 +3700,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         detected_service = detect_service_type(payload["pickup_address"], payload["dropoff_address"], payload.get("service_type"))
         service_type = payload.get("service_type") or detected_service
         hours_booked = int(payload.get("hours_booked", payload.get("hours", 0)) or 0)
+        include_vat = True if not dispatch else (payload.get("include_vat") is not False)
         if manual_net_pence is not None:
             if verified_quote:
                 distance_mi = verified_quote["distance_miles"]
@@ -3717,7 +3718,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 calculated_dur = int(calculated_dist * 2.4 + 10)
                 distance_mi = float(payload.get("estimated_distance_mi", calculated_dist))
                 duration_min = int(payload.get("estimated_duration_min", calculated_dur))
-            vat_pence = dispatch_invoices.rounded(Decimal(manual_net_pence) * Decimal("20") / Decimal("100"))
+            vat_pence = dispatch_invoices.rounded(Decimal(manual_net_pence) * Decimal("20") / Decimal("100")) if include_vat else 0
             net_fare = manual_net_pence / 100.0
             parking_fee = 0.0
             dropoff_fee = 0.0
@@ -3731,8 +3732,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             parking_fee = verified_quote["parking_fee"]
             dropoff_fee = verified_quote["dropoff_fee"]
             congestion_charge = verified_quote["congestion_charge"]
-            vat_amount = verified_quote["vat_amount"]
-            total_fare = verified_quote["total_fare"]
+            vat_amount = verified_quote["vat_amount"] if include_vat else 0.0
+            total_fare = verified_quote["total_fare"] if include_vat else subtotal
             distance_mi = verified_quote["distance_miles"]
             duration_min = round(verified_quote["duration_minutes"])
             pickup_lat, pickup_lng = (verified_quote["pickup_location"][k] for k in ("lat", "lng"))
@@ -3773,7 +3774,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             dropoff_fee = fare_result.get("dropoff_fee", 0.0)
             congestion_charge = float(payload.get("congestion_charge", fare_result.get("congestion_charge", 0.0)))
             subtotal = round(net_fare + parking_fee + dropoff_fee + congestion_charge, 2)
-            vat_amount = round((net_fare + parking_fee + dropoff_fee) * 0.20, 2)
+            vat_amount = round((net_fare + parking_fee + dropoff_fee) * 0.20, 2) if include_vat else 0.0
             total_fare = round(subtotal + vat_amount, 2)
             # Legacy mode only; signed-quote mode above never trusts browser totals.
             if payload.get("total_fare"):
@@ -4397,7 +4398,11 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.send_json({"error": str(error)}, 400)
             return
         taxable = net_fare + parking_fee + dropoff_fee + waiting_fee + extra_stops_fee
-        vat_amount = round(taxable * 0.20, 2)
+        if "include_vat" in payload:
+            include_vat = payload.get("include_vat") is not False
+        else:
+            include_vat = bool(float(booking.get("vat_amount") or 0) > 0 or float(booking.get("fare_amount") or 0) == 0)
+        vat_amount = round(taxable * 0.20, 2) if include_vat else 0.0
         total_fare = round(taxable + vat_amount + congestion_charge, 2)
 
         cursor.execute("""
