@@ -97,11 +97,12 @@
     const pickup = getAddressVal('booking-pickup');
     const dropoff = getAddressVal('booking-destination') || (hourly ? 'As directed' : '');
     const select = form.elements.hours;
-    const available = Boolean(pickup && dropoff && (hourly || service === 'Point-to-point transfer'));
-    document.querySelector('#booking-duration').hidden = !available;
-    select.options[0].disabled = hourly;
-    if (hourly && select.value === '2') select.value = '4';
-    const duration = available ? select.value : '0';
+    const durationBox = document.querySelector('#booking-duration');
+    if (durationBox) durationBox.hidden = !hourly;
+    if (select && hourly && (!select.value || select.value === '2' || select.value === '3')) {
+      select.value = '4';
+    }
+    const duration = hourly && select ? (select.value || '4') : '0';
     return {pickup, dropoff, vehicle: form.elements.vehicle.value || 'Mercedes-Benz S-Class',
       service: duration === 'open' ? 'Open hours chauffeur service' : service,
       hours: duration === 'open' ? '0' : duration, stops: JSON.stringify(stops.values())};
@@ -230,13 +231,17 @@
     timeInput.addEventListener('change', syncDateTime);
   }
 
-  // Service Chips & Dynamic Toggling
+  // Auto-Detected Service & Optional Hourly / Private Jet Toggles
   const chips = document.querySelectorAll('.ga-service-chip');
   const flightGroup = document.querySelector('#booking-flight-group');
+  const hourlyToggle = document.getElementById('booking-hourly-toggle');
+  const autoServiceNote = document.getElementById('booking-auto-service-note');
+  const privateJetToggle = document.getElementById('booking-private-jet-toggle');
 
   const aviationPanel = document.getElementById('private-aviation-locations');
   const aviationSelect = document.getElementById('private-aviation-location');
   let aviationLocationsLoaded = false;
+  let privateJetManuallyOpened = false;
   const privateAviationLocation = /\b(?:harrods aviation|signature (?:aviation|flight support)|netjets|flexjet|universal aviation|inflite|jetex|jet cent(?:re|er)|oxfordjet|farnborough airport|biggin hill|(?:raf )?northolt|denham (?:aerodrome|airfield)|blackbushe airport|elstree aerodrome|fairoaks airport|wycombe air park)\b/i;
 
   async function loadAviationLocations() {
@@ -268,10 +273,54 @@
     if (aviationSelect) aviationSelect.value = '';
   });
 
-  const onServiceChange = () => {
-    const s = form.elements.serviceType.value;
+  if (privateJetToggle && aviationPanel) {
+    privateJetToggle.addEventListener('click', () => {
+      privateJetManuallyOpened = aviationPanel.hidden;
+      aviationPanel.hidden = !privateJetManuallyOpened;
+      privateJetToggle.textContent = privateJetManuallyOpened ? 'Hide private jet terminals ▴' : 'Private jet terminal? ▾';
+      if (privateJetManuallyOpened) loadAviationLocations();
+    });
+  }
+
+  function detectAutoService() {
+    if (!form.elements.serviceType) return 'Point-to-point transfer';
+    const pVal = getAddressVal('booking-pickup');
+    const dVal = getAddressVal('booking-destination');
+    const combined = `${pVal} ${dVal}`.trim();
+    let detected = 'Point-to-point transfer';
+    let noteText = 'Service type is detected automatically from your route';
+
+    if (hourlyToggle?.checked) {
+      detected = 'Hourly chauffeur service';
+      noteText = '⏱️ Hourly chauffeur service · 10 miles/hr included';
+    } else if (privateAviationLocation.test(combined)) {
+      detected = 'Private aviation';
+      noteText = '🛩️ Private aviation transfer detected';
+    } else if (isAirportLocation(pVal)) {
+      detected = 'Airport arrival';
+      noteText = '✈️ Airport arrival detected · Meet & Greet included';
+    } else if (isAirportLocation(dVal)) {
+      detected = 'Airport departure';
+      noteText = '✈️ Airport departure detected';
+    } else if (pVal || dVal) {
+      detected = 'Point-to-point transfer';
+      noteText = '📍 Direct point-to-point transfer';
+    }
+
+    form.elements.serviceType.value = detected;
+    if (autoServiceNote) autoServiceNote.textContent = noteText;
+    return detected;
+  }
+
+  const onServiceChange = (skipDetect = false) => {
+    const s = skipDetect ? form.elements.serviceType.value : detectAutoService();
     const isHourly = s === 'Hourly chauffeur service';
-    if (aviationPanel) aviationPanel.hidden = s !== 'Private aviation';
+    if (hourlyToggle && hourlyToggle.checked !== isHourly && skipDetect) {
+      hourlyToggle.checked = isHourly;
+    }
+    if (aviationPanel) {
+      aviationPanel.hidden = !(s === 'Private aviation' || privateJetManuallyOpened);
+    }
     if (s === 'Private aviation') loadAviationLocations();
 
     chips.forEach(chip => {
@@ -294,8 +343,11 @@
       form.elements.destination.placeholder = 'As directed (or enter first destination)';
     } else {
       form.elements.destination.required = true;
-      form.elements.destination.placeholder = 'Enter drop-off address or postcode';
+      form.elements.destination.placeholder = 'Enter destination address, postcode, or airport';
     }
+
+    const durationBox = document.querySelector('#booking-duration');
+    if (durationBox) durationBox.hidden = !isHourly;
 
     updateConditionalFlightDisplay();
     updateRouteAndMetrics();
@@ -303,15 +355,19 @@
     updateWhatsAppLinks();
   };
 
+  if (hourlyToggle) {
+    hourlyToggle.addEventListener('change', () => onServiceChange(false));
+  }
+
   chips.forEach(chip => {
     chip.addEventListener('click', () => {
       form.elements.serviceType.value = chip.dataset.service;
-      onServiceChange();
+      onServiceChange(true);
     });
   });
 
   if (form.elements.serviceType) {
-    form.elements.serviceType.addEventListener('change', onServiceChange);
+    form.elements.serviceType.addEventListener('change', () => onServiceChange(true));
   }
 
   // Vehicle Selection in Step 2
@@ -631,7 +687,7 @@
           }
         }
         if(distEl)distEl.textContent=q.as_directed?'As directed':q.distance_miles.toFixed(1)+' miles';
-        if(durEl)durEl.textContent=q.as_directed?spec.hours+' hours':Math.round(q.duration_minutes)+' minutes';
+        if(durEl)durEl.textContent=q.as_directed?(spec.service.startsWith('Open hours')?'Open hours':spec.hours+' hours'):Math.round(q.duration_minutes)+' minutes';
         if(locsEl)locsEl.textContent=spec.pickup+' → '+spec.dropoff;
         updatePricingAndReview();
       }catch(error){
@@ -644,10 +700,10 @@
     }
 
     if (isHourly) {
-      journeyDistanceMiles = 20.0;
-      journeyDurationMinutes = 120;
-      if (distEl) distEl.textContent = '20 miles (included)';
-      if (durEl) durEl.textContent = '2 hours allocated';
+      journeyDistanceMiles = 40.0;
+      journeyDurationMinutes = 240;
+      if (distEl) distEl.textContent = '40 miles (included)';
+      if (durEl) durEl.textContent = '4 hours minimum';
       if (locsEl) locsEl.textContent = `${pVal || 'London'} (As directed)`;
 
       const pCoords = guessCoordinates(pVal) || { lat: 51.5074, lng: -0.1278 };
@@ -1092,8 +1148,8 @@
 
   // Real-time Event Listeners
   ['input', 'change'].forEach(ev => {
-    if (form.elements.pickup) form.elements.pickup.addEventListener(ev, () => { updateRouteAndMetrics(); updatePricingAndReview(); updateWhatsAppLinks(); });
-    if (form.elements.destination) form.elements.destination.addEventListener(ev, () => { updateRouteAndMetrics(); updatePricingAndReview(); updateWhatsAppLinks(); });
+    if (form.elements.pickup) form.elements.pickup.addEventListener(ev, () => { detectAutoService(); updateConditionalFlightDisplay(); updateRouteAndMetrics(); updatePricingAndReview(); updateWhatsAppLinks(); });
+    if (form.elements.destination) form.elements.destination.addEventListener(ev, () => { detectAutoService(); updateConditionalFlightDisplay(); updateRouteAndMetrics(); updatePricingAndReview(); updateWhatsAppLinks(); });
     if (form.elements.passengers) form.elements.passengers.addEventListener(ev, () => { checkCapacity(); updatePricingAndReview(); updateWhatsAppLinks(); });
     if (form.elements.largeCases) form.elements.largeCases.addEventListener(ev, () => { checkCapacity(); updatePricingAndReview(); updateWhatsAppLinks(); });
     if (form.elements.email) form.elements.email.addEventListener(ev, async () => {
@@ -1684,7 +1740,16 @@
 
   // Initialize
   syncDateTime();
-  onServiceChange();
+  const initialServiceQuery = query.get('service') || '';
+  if (initialServiceQuery === 'Hourly chauffeur service' && hourlyToggle) {
+    hourlyToggle.checked = true;
+  } else if (initialServiceQuery === 'Private aviation' && aviationPanel) {
+    privateJetManuallyOpened = true;
+    aviationPanel.hidden = false;
+    if (privateJetToggle) privateJetToggle.textContent = 'Hide private jet terminals ▴';
+    loadAviationLocations();
+  }
+  onServiceChange(false);
   if (query.has('pickup')) {
     const pVal = (query.get('pickup') || '').trim();
     const pEl = document.querySelector('#booking-pickup');
