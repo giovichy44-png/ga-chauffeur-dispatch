@@ -1685,6 +1685,14 @@
   // Initialize
   syncDateTime();
   onServiceChange();
+  if (query.has('pickup')) {
+    const pVal = (query.get('pickup') || '').trim();
+    const pEl = document.querySelector('#booking-pickup');
+    if (pVal && pEl) {
+      pEl.value = pVal;
+      pEl.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
   if (query.has('vehicle')) {
     selectVehicle(query.get('vehicle'));
   } else {

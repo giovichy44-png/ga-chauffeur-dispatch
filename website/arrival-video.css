@@ -1,4 +1,4 @@
-.hero .arrival-video {
+.hero .arrival-still {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -8,18 +8,18 @@
 }
 
 
-body:has(.arrival-video) .car-showcase {
+body:has(.arrival-still) .car-showcase {
   min-height: 0;
   background: #1c2428;
   padding: 45px 7%;
 }
 
-body:has(.arrival-video) .car-showcase::before {
+body:has(.arrival-still) .car-showcase::before {
   content: none;
 }
 
 @media (max-width: 800px) {
-  .hero .arrival-video {
+  .hero .arrival-still {
     position: relative;
     display: block;
     aspect-ratio: 16 / 9;
