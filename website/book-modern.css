@@ -4,6 +4,7 @@ body.ga-book-modern {
   color: #202726;
 }
 body.ga-book-modern .enquiry-page {
+  display: block !important;
   background: #f7f6f2 !important;
   padding: 42px 5% 80px !important;
 }
