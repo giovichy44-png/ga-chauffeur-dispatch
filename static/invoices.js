@@ -181,9 +181,22 @@ function updateClientOptions(selected) {
   form.elements.client_id.value = selected ?? '';
 }
 
+function updatePaymentProfileOptions() {
+  const select = form.elements.payment_profile;
+  if (!select) return;
+  const pd = state.payment_details || {};
+  const primaryLabel = pd.account_name ? `Option 1 · ${pd.account_name}` : 'Option 1 (Default bank details)';
+  const secName = pd.secondary_label || pd.secondary_account_name || 'Alternative bank details';
+  const secondaryLabel = `Option 2 · ${secName}`;
+  const current = select.value || 'primary';
+  select.replaceChildren(option('primary', primaryLabel), option('secondary', secondaryLabel));
+  select.value = current === 'secondary' ? 'secondary' : 'primary';
+}
+
 async function load() {
   Object.assign(state, await api());
   updateClientOptions(form.elements.client_id.value);
+  updatePaymentProfileOptions();
   $('catalog').replaceChildren(option('', 'Select an item'),
     ...state.invoice_items.map(item => option(item.id, item.description)));
   renderClients();
@@ -297,10 +310,11 @@ function editInvoice(invoice = {}) {
   if (!state.today) return;
   show('editor');
   updateClientOptions(invoice.client_id);
+  updatePaymentProfileOptions();
   fill(form, {
     id:invoice.id, client_id:invoice.client_id, issued:invoice.issued || state.today,
     due:invoice.due || state.today, comments:invoice.comments, discount:(invoice.discount_pence || 0) / 100,
-    vat_percent:invoice.vat_percent || 20
+    vat_percent:invoice.vat_percent || 20, payment_profile:invoice.payment_profile || 'primary'
   });
   const days = invoice.issued ? (Date.parse(invoice.due) - Date.parse(invoice.issued)) / 86400000 : 0;
   form.elements.terms_days.value = [0,1,7,30].includes(days) ? String(days) : 'custom';
@@ -417,7 +431,7 @@ $('payment-details-file').addEventListener('change', async event => {
     const data = JSON.parse(await input.files[0].text());
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error();
     const form = $('payment-settings');
-    for (const field of ['account_name','sort_code','account_number','bic','iban','vat_number','card_link']) {
+    for (const field of ['account_name','sort_code','account_number','bic','iban','vat_number','card_link','secondary_label','secondary_account_name','secondary_sort_code','secondary_account_number','secondary_bic','secondary_iban','secondary_card_link']) {
       if (typeof data[field] === 'string') form.elements[field].value = data[field];
     }
     notice('Payment details loaded. Save to apply them to invoices.');
@@ -441,7 +455,13 @@ $('client-import').onsubmit = async event => {
   finally { event.submitter.disabled = false; }
 };
 load().then(() => {
-  const editId = new URLSearchParams(location.search).get('edit');
+  const params = new URLSearchParams(location.search);
+  if (params.get('new') === '1') {
+    editInvoice();
+    history.replaceState(null, '', '/invoices.html');
+    return;
+  }
+  const editId = params.get('edit');
   if (!editId) return;
   const invoice = state.invoices.find(row => String(row.id) === String(editId));
   if (invoice) {
