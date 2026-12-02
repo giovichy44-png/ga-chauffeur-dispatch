@@ -10,16 +10,19 @@
 <link rel="manifest" href="/invoices-app.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/invoices-icon-180.png?v=classic-ga">
 <link rel="icon" type="image/png" href="/invoices-icon-192.png?v=classic-ga">
-<link rel="stylesheet" href="/invoices.css?v=5">
-<script defer src="/invoices.js?v=12"></script>
+<link rel="stylesheet" href="/invoices.css?v=6">
+<script defer src="/invoices.js?v=13"></script>
 </head>
 <body>
 <header>
   <img src="/assets/ga-logo.png" width="195" alt="GA Chauffeur Services">
-  <div class="app-links"><button id="install-invoicing" type="button" hidden>Install app</button><a href="/">Back to Dispatch</a></div>
+  <div class="app-links"><button id="install-invoicing" type="button" hidden>Install app</button><a href="/reports.html">Reports &amp; Logs</a><a href="/">Back to Dispatch</a></div>
 </header>
 <main>
-  <div class="heading"><h1>Invoicing</h1><button id="new" type="button">New invoice</button></div>
+  <div class="heading">
+    <div><h1>Invoicing</h1><p class="heading-sub">Manage active invoices, client billing profiles, and completed paid archives by year.</p></div>
+    <button id="new" type="button">+ New invoice</button>
+  </div>
   <nav aria-label="Invoicing sections">
     <button data-view="invoices" aria-pressed="true">Invoices</button>
     <button data-view="clients" aria-pressed="false">Clients</button>
@@ -28,8 +31,19 @@
   </nav>
   <p id="message" role="status" aria-live="polite"></p>
   <section id="invoices">
-    <label class="search">Find an invoice <input id="search" type="search" placeholder="Invoice number, client or status"></label>
-    <label class="check"><input id="show-deleted-invoices" type="checkbox"> Show deleted invoices</label>
+    <div id="invoice-kpis" class="inv-kpis"></div>
+    <div class="inv-toolbar">
+      <div class="inv-view-pills" role="group" aria-label="Invoice filter">
+        <button type="button" data-inv-filter="open" aria-pressed="true">Active / Open</button>
+        <button type="button" data-inv-filter="paid_by_year" aria-pressed="false">Completed &amp; Paid (by Year)</button>
+        <button type="button" data-inv-filter="all" aria-pressed="false">All Invoices</button>
+      </div>
+      <div class="inv-search-wrap">
+        <select id="paid-year-filter" aria-label="Filter paid invoices by year" hidden></select>
+        <input id="search" type="search" placeholder="Search invoice #, client, ref, or status">
+        <label class="check" style="min-height:auto;margin:0"><input id="show-deleted-invoices" type="checkbox"> Deleted</label>
+      </div>
+    </div>
     <div id="invoice-list"></div>
   </section>
   <section id="clients" hidden>

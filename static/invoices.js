@@ -2,12 +2,17 @@
 
 const $ = id => document.getElementById(id);
 const form = $('invoice-form');
-const state = {invoices: [], invoice_clients: [], invoice_items: []};
+const state = {invoices: [], invoice_clients: [], invoice_items: [], invFilter: 'open'};
 const currency = new Intl.NumberFormat('en-GB', {style:'currency', currency:'GBP'});
-const money = pence => currency.format(pence / 100);
+const money = pence => currency.format((Number(pence) || 0) / 100);
 const code = id => 'GA-INV-' + String(id).padStart(5, '0');
 const statuses = {draft:'Draft', review:'Review charges', queued:'Ready to send', sending:'Check delivery', sent:'Sent', failed:'Email failed'};
-const statusOf = invoice => invoice.paid ? 'Paid' : statuses[invoice.delivery];
+const statusOf = invoice => invoice.paid ? 'Paid' : (statuses[invoice.delivery] || invoice.delivery || 'Draft');
+const yearOfInvoice = invoice => {
+  const src = invoice.paid_at || invoice.issued || invoice.due || invoice.created_at || '';
+  const m = String(src).match(/(\d{4})/);
+  return m ? m[1] : String(new Date().getFullYear());
+};
 
 function notice(message) {
   $('message').textContent = message;
@@ -124,27 +129,191 @@ function previewInvoice(invoice) {
   );
 }
 
+function renderInvoiceKpis() {
+  const host = $('invoice-kpis');
+  if (!host) return;
+  const active = state.invoices.filter(inv => !inv.archived_at);
+  const unpaid = active.filter(inv => !inv.paid);
+  const paidAll = active.filter(inv => Boolean(inv.paid));
+  const currentYear = String((state.today || '').slice(0, 4) || new Date().getFullYear());
+  const paidThisYear = paidAll.filter(inv => yearOfInvoice(inv) === currentYear);
+  const outstandingPence = unpaid.reduce((s, inv) => s + (Number(inv.balance_pence) || 0), 0);
+  const paidYearPence = paidThisYear.reduce((s, inv) => s + (Number(inv.total_pence) || 0), 0);
+  const paidAllPence = paidAll.reduce((s, inv) => s + (Number(inv.total_pence) || 0), 0);
+  const cards = [
+    {cls:'kpi-due', label:'Outstanding Balance', val:money(outstandingPence), sub:`${unpaid.length} open / unpaid`},
+    {cls:'kpi-paid', label:`Paid in ${currentYear}`, val:money(paidYearPence), sub:`${paidThisYear.length} completed invoice${paidThisYear.length === 1 ? '' : 's'}`},
+    {cls:'kpi-paid', label:'Completed & Paid (All Years)', val:money(paidAllPence), sub:`${paidAll.length} paid total`},
+    {cls:'', label:'Total Active Invoices', val:String(active.length), sub:`${active.filter(i => Number(i.vat_pence) > 0).length} VAT · ${active.filter(i => !(Number(i.vat_pence) > 0)).length} Non-VAT`}
+  ];
+  host.replaceChildren(...cards.map(c => {
+    const el = document.createElement('div');
+    el.className = 'inv-kpi' + (c.cls ? ' ' + c.cls : '');
+    const l = document.createElement('div'); l.className = 'inv-kpi-label'; l.textContent = c.label;
+    const v = document.createElement('div'); v.className = 'inv-kpi-value'; v.textContent = c.val;
+    const s = document.createElement('div'); s.className = 'inv-kpi-sub'; s.textContent = c.sub;
+    el.append(l, v, s);
+    return el;
+  }));
+}
+
+function buildInvoiceCard(invoice) {
+  const row = document.createElement('article');
+  const main = document.createElement('div');
+  main.className = 'inv-row-main';
+  const head = document.createElement('div');
+  head.className = 'inv-row-head';
+
+  const codeEl = document.createElement('span');
+  codeEl.className = 'inv-code';
+  codeEl.textContent = code(invoice.id);
+
+  const clientEl = document.createElement('span');
+  clientEl.className = 'inv-client';
+  clientEl.textContent = invoice.client_name || 'Unnamed Client';
+
+  const statusBadge = document.createElement('span');
+  const stClass = invoice.paid ? 'paid' : (invoice.delivery || 'draft');
+  statusBadge.className = 'inv-badge ' + stClass;
+  statusBadge.textContent = statusOf(invoice);
+
+  const hasVat = Number(invoice.vat_pence) > 0 || Number(invoice.vat_percent) > 0;
+  const vatBadge = document.createElement('span');
+  vatBadge.className = 'inv-badge ' + (hasVat ? 'vat' : 'draft');
+  vatBadge.textContent = hasVat ? `VAT ${Number(invoice.vat_percent || 20)}%` : 'No VAT';
+
+  head.append(codeEl, clientEl, statusBadge, vatBadge);
+
+  const journeyStatus = invoice.booking_id && invoice.booking_status !== 'COMPLETED' ? 'Awaiting journey completion' : '';
+  const meta = document.createElement('p');
+  meta.textContent = [
+    invoice.issued ? ('Issued ' + invoice.issued) : '',
+    invoice.due ? ('Due ' + invoice.due) : '',
+    invoice.booking_reference ? ('Ref ' + invoice.booking_reference) : '',
+    journeyStatus
+  ].filter(Boolean).join(' · ');
+  main.append(head, meta);
+
+  const amounts = document.createElement('div');
+  amounts.className = 'inv-amounts';
+  const totalEl = document.createElement('div');
+  totalEl.className = 'inv-total-amt';
+  totalEl.textContent = money(invoice.total_pence);
+  const balEl = document.createElement('div');
+  const isOverdue = !invoice.paid && invoice.due && state.today && invoice.due < state.today;
+  balEl.className = 'inv-bal-amt' + (invoice.paid ? ' paid' : isOverdue ? ' overdue' : '');
+  balEl.textContent = invoice.paid ? 'Paid in full' : ('Balance ' + money(invoice.balance_pence));
+  amounts.append(totalEl, balEl);
+
+  const controls = document.createElement('div');
+  controls.className = 'inv-row-actions';
+  const viewBtn = button('View PDF', () => previewInvoice(invoice));
+  viewBtn.classList.add('primary-sm');
+  controls.append(viewBtn);
+  if (!invoice.archived_at && invoice.delivery !== 'sending') controls.append(button(invoice.delivery === 'sent' ? 'Revise' : 'Edit', () => editInvoice(invoice)));
+  controls.append(button('Duplicate', () => duplicateInvoice(invoice)));
+  if (!invoice.archived_at && !invoiceSendIssue(invoice)) controls.append(button(invoice.delivery === 'sent' ? 'Resend' : 'Email', () => sendInvoice(invoice)));
+  if (!invoice.archived_at && invoice.balance_pence > 0) controls.append(button('Record payment', () => openPayment(invoice)));
+  controls.append(button(invoice.archived_at ? 'Restore' : 'Delete', () => changeInvoiceArchive(invoice)));
+
+  row.append(main, amounts, controls);
+  return row;
+}
+
 function renderInvoices() {
+  renderInvoiceKpis();
   const search = $('search').value.toLowerCase().trim();
   const deleted = $('show-deleted-invoices').checked;
-  const invoices = state.invoices.filter(invoice => Boolean(invoice.archived_at) === deleted &&
-    [code(invoice.id), invoice.client_name, invoice.booking_reference, statusOf(invoice)].join(' ').toLowerCase().includes(search));
-  $('invoice-list').replaceChildren(...invoices.map(invoice => {
-    const controls = [button('View PDF', () => previewInvoice(invoice))];
-    if (!invoice.archived_at && invoice.delivery !== 'sending') controls.push(button(invoice.delivery === 'sent' ? 'Revise' : 'Edit', () => editInvoice(invoice)));
-    controls.push(button('Duplicate', () => duplicateInvoice(invoice)));
-    controls.push(button(invoice.archived_at ? 'Restore' : 'Delete invoice', () => changeInvoiceArchive(invoice)));
-    if (!invoice.archived_at && !invoiceSendIssue(invoice)) controls.push(button(invoice.delivery === 'sent' ? 'Email another copy' : 'Email invoice', () => sendInvoice(invoice)));
-    if (!invoice.archived_at && invoice.balance_pence > 0) controls.push(button('Record payment', () => openPayment(invoice)));
-    const journeyStatus = invoice.booking_id && invoice.booking_status !== 'COMPLETED' ? 'Awaiting journey completion' : '';
-    return entry(code(invoice.id) + ' · ' + invoice.client_name,
-      [statusOf(invoice), journeyStatus, invoice.booking_reference, 'Balance ' + money(invoice.balance_pence),
-        'Due ' + invoice.due].filter(Boolean).join(' · '), controls);
-  }));
-  if (!invoices.length) $('invoice-list').textContent = search ? 'No invoices match.' : 'No invoices yet.';
+  const yearSelect = $('paid-year-filter');
+  const filterMode = deleted ? 'all' : (state.invFilter || 'open');
+
+  document.querySelectorAll('[data-inv-filter]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(!deleted && btn.dataset.invFilter === filterMode));
+  });
+
+  const matching = state.invoices.filter(invoice => {
+    if (Boolean(invoice.archived_at) !== deleted) return false;
+    if (!deleted && filterMode === 'open' && invoice.paid) return false;
+    if (!deleted && filterMode === 'paid_by_year' && !invoice.paid) return false;
+    return [code(invoice.id), invoice.client_name, invoice.booking_reference, statusOf(invoice), yearOfInvoice(invoice)]
+      .join(' ').toLowerCase().includes(search);
+  });
+
+  if (!deleted && filterMode === 'paid_by_year') {
+    const allPaidYears = Array.from(new Set(
+      state.invoices.filter(i => !i.archived_at && i.paid).map(yearOfInvoice)
+    )).sort((a, b) => b.localeCompare(a));
+    if (yearSelect) {
+      const prev = yearSelect.value || 'all';
+      yearSelect.hidden = false;
+      yearSelect.replaceChildren(option('all', 'All years'), ...allPaidYears.map(y => option(y, y)));
+      yearSelect.value = allPaidYears.includes(prev) ? prev : 'all';
+    }
+    const chosenYear = yearSelect ? yearSelect.value : 'all';
+    const filteredPaid = chosenYear && chosenYear !== 'all'
+      ? matching.filter(inv => yearOfInvoice(inv) === chosenYear)
+      : matching;
+
+    const groups = new Map();
+    for (const inv of filteredPaid) {
+      const yr = yearOfInvoice(inv);
+      if (!groups.has(yr)) groups.set(yr, []);
+      groups.get(yr).push(inv);
+    }
+    const years = Array.from(groups.keys()).sort((a, b) => b.localeCompare(a));
+    if (!years.length) {
+      const empty = document.createElement('div');
+      empty.className = 'inv-empty';
+      empty.textContent = search ? 'No completed paid invoices match your search.' : 'No completed paid invoices recorded yet.';
+      $('invoice-list').replaceChildren(empty);
+      return;
+    }
+    $('invoice-list').replaceChildren(...years.map(yr => {
+      const items = groups.get(yr);
+      const totalPence = items.reduce((s, i) => s + (Number(i.total_pence) || 0), 0);
+      const vatCount = items.filter(i => Number(i.vat_pence) > 0).length;
+      const section = document.createElement('div');
+      section.className = 'year-group';
+      const hdr = document.createElement('div');
+      hdr.className = 'year-group-header';
+      const title = document.createElement('div');
+      title.className = 'year-group-title';
+      title.textContent = `${yr} · Completed & Paid`;
+      const meta = document.createElement('div');
+      meta.className = 'year-group-meta';
+      const cnt = document.createElement('span');
+      cnt.textContent = `${items.length} invoice${items.length === 1 ? '' : 's'} (${vatCount} VAT · ${items.length - vatCount} Non-VAT)`;
+      const tot = document.createElement('span');
+      tot.className = 'year-group-total';
+      tot.textContent = money(totalPence);
+      meta.append(cnt, tot);
+      hdr.append(title, meta);
+      section.append(hdr, ...items.map(buildInvoiceCard));
+      return section;
+    }));
+    return;
+  }
+
+  if (yearSelect) yearSelect.hidden = true;
+  if (!matching.length) {
+    const empty = document.createElement('div');
+    empty.className = 'inv-empty';
+    empty.textContent = search ? 'No invoices match your search.' : (filterMode === 'open' ? 'All invoices are settled — check Completed & Paid (by Year).' : 'No invoices yet.');
+    $('invoice-list').replaceChildren(empty);
+    return;
+  }
+  $('invoice-list').replaceChildren(...matching.map(buildInvoiceCard));
 }
 
 $('show-deleted-invoices').onchange = renderInvoices;
+if ($('paid-year-filter')) $('paid-year-filter').onchange = renderInvoices;
+document.querySelectorAll('[data-inv-filter]').forEach(btn => {
+  btn.onclick = () => {
+    $('show-deleted-invoices').checked = false;
+    state.invFilter = btn.dataset.invFilter;
+    renderInvoices();
+  };
+});
 
 function option(value, title) {
   return new Option(title, value);

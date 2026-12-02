@@ -159,6 +159,16 @@ async function load() {
         } catch (error) { tip(error.message); }
         finally { button.disabled = false; }
       }), action('Edit profile', () => edit(profileForm, chauffeur)),
+      action('Delete profile', async button => {
+        if (!confirm(`Delete chauffeur profile ${chauffeur.call_sign} · ${chauffeur.name}? Historical booking records stay intact.`)) return;
+        button.disabled = true;
+        try {
+          await request('chauffeur-delete', {id:chauffeur.id});
+          await load();
+          tip(`Deleted chauffeur profile ${chauffeur.name}.`);
+        } catch (error) { tip(error.message); }
+        finally { button.disabled = false; }
+      }),
       action('Show password', async button => {
         const existing = button.parentElement.querySelector('output');
         if (existing) {

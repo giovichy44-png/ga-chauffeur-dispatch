@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin Reports &amp; Logs · GA Chauffeur Services</title>
+<meta name="theme-color" content="#17211c">
+<link rel="stylesheet" href="/invoices.css?v=6">
+<style>
+  .rep-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 18px}
+  .rep-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:14px 0 20px}
+  .rep-kpi{background:#fff;border:1px solid #d4ddd5;border-top:3px solid #c9b894;border-radius:10px;padding:14px 16px;box-shadow:0 2px 8px rgba(23,33,28,.05)}
+  .rep-kpi span{display:block;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.1em;color:#52645a;margin-bottom:4px}
+  .rep-kpi strong{font:600 1.45rem/1.1 Georgia,serif;color:#17211c}
+  .rep-controls{display:flex;gap:10px;flex-wrap:wrap;align-items:end;background:#fff;border:1px solid #d4ddd5;border-radius:10px;padding:14px 16px;margin-bottom:16px}
+  .rep-controls label{min-width:130px;flex:0 1 auto}
+  .rep-table-wrap{overflow-x:auto;background:#fff;border:1px solid #d4ddd5;border-radius:10px;margin:10px 0 18px}
+  .rep-table{width:100%;border-collapse:collapse;font-size:13.5px}
+  .rep-table th,.rep-table td{padding:10px 12px;text-align:left;border-bottom:1px solid #e7ece6;vertical-align:top}
+  .rep-table th{background:#f5f7f3;font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#52645a;font-weight:700}
+  .rep-table tr.clickable{cursor:pointer}
+  .rep-table tr.clickable:hover{background:#faf8f1}
+  .rep-num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}
+  .badge-paid{background:#dcfce7;color:#166534}
+  .badge-sent{background:#e0f2fe;color:#075985}
+  .badge-draft{background:#fef3c7;color:#92400e}
+  .badge-del{background:#fee2e2;color:#991b1b}
+  .badge-admin{background:#17211c;color:#e8d6ad}
+  .badge-staff{background:#e2e8f0;color:#334155}
+  #job-audit-map{width:100%;height:380px;border-radius:10px;border:1px solid #d4ddd5;background:#1d2824;margin:12px 0}
+  .job-audit-grid{display:grid;grid-template-columns:1.1fr 1fr;gap:16px}
+  @media(max-width:860px){.job-audit-grid{grid-template-columns:1fr}}
+  .timeline-item{padding:10px 12px;border-left:3px solid #c9b894;background:#fafbf8;border-radius:0 8px 8px 0;margin-bottom:8px;font-size:13px}
+  .timeline-item small{color:#52645a;display:block;margin-top:3px}
+  .section-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:18px}
+  .danger-btn{background:#991b1b;border-color:#991b1b;color:#fff}
+  @media print{header,.rep-tabs,.rep-controls,.no-print{display:none!important}body{background:#fff}main{max-width:100%;padding:0}}
+</style>
+<script defer src="/reports.js?v=1"></script>
+</head>
+<body>
+<header>
+  <img src="/assets/ga-logo.png" width="195" alt="GA Chauffeur Services">
+  <div class="app-links">
+    <a href="/invoices.html">Invoicing</a>
+    <a href="/fleet.html">Fleet &amp; Chauffeurs</a>
+    <a href="/">Back to Dispatch</a>
+  </div>
+</header>
+<main>
+  <div class="heading">
+    <h1>Admin Reports &amp; Logs</h1>
+    <button id="btn-download-pdf" type="button" class="no-print">Download PDF Report</button>
+  </div>
+  <nav class="rep-tabs" aria-label="Report sections">
+    <button type="button" data-tab="financial" aria-pressed="true">Financial Reports</button>
+    <button type="button" data-tab="jobs" aria-pressed="false">Jobs &amp; GPS Tracking Log</button>
+    <button type="button" data-tab="audit" aria-pressed="false">User Activity Log</button>
+    <button type="button" data-tab="users" aria-pressed="false">Admin Users</button>
+  </nav>
+  <p id="rep-message" role="status" aria-live="polite"></p>
+
+  <!-- TAB 1: FINANCIAL REPORTS -->
+  <section id="tab-financial">
+    <div class="rep-controls">
+      <label>Period
+        <select id="rep-period">
+          <option value="month">Monthly</option>
+          <option value="quarter">Quarterly</option>
+          <option value="half_year">6 Months</option>
+          <option value="year">Full Year</option>
+          <option value="all">All History</option>
+        </select>
+      </label>
+      <label id="wrap-year">Year<select id="rep-year"></select></label>
+      <label id="wrap-month">Month
+        <select id="rep-month">
+          <option value="1">January</option><option value="2">February</option><option value="3">March</option>
+          <option value="4">April</option><option value="5">May</option><option value="6">June</option>
+          <option value="7">July</option><option value="8">August</option><option value="9">September</option>
+          <option value="10">October</option><option value="11">November</option><option value="12">December</option>
+        </select>
+      </label>
+      <label id="wrap-quarter" hidden>Quarter
+        <select id="rep-quarter">
+          <option value="1">Q1 (Jan–Mar)</option><option value="2">Q2 (Apr–Jun)</option>
+          <option value="3">Q3 (Jul–Sep)</option><option value="4">Q4 (Oct–Dec)</option>
+        </select>
+      </label>
+      <label id="wrap-half" hidden>Half Year
+        <select id="rep-half">
+          <option value="1">H1 (Jan–Jun)</option><option value="2">H2 (Jul–Dec)</option>
+        </select>
+      </label>
+      <button type="button" id="btn-refresh-report">Apply</button>
+    </div>
+
+    <div id="rep-kpis" class="rep-kpis"></div>
+
+    <div class="section-head"><h2>Monthly Figures</h2></div>
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Month</th><th class="rep-num">Jobs</th><th class="rep-num">Invoices</th><th class="rep-num">With VAT</th><th class="rep-num">Without VAT</th><th class="rep-num">Total Billed</th><th class="rep-num">Paid</th><th class="rep-num">Balance</th></tr>
+    </thead><tbody id="tbl-monthly"></tbody></table></div>
+
+    <div class="section-head"><h2>Per-Client Totals &amp; Job Counts</h2></div>
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Client</th><th class="rep-num">Jobs</th><th class="rep-num">Invoices</th><th class="rep-num">Net</th><th class="rep-num">VAT</th><th class="rep-num">Total</th><th class="rep-num">Paid</th><th class="rep-num">Balance</th></tr>
+    </thead><tbody id="tbl-clients"></tbody></table></div>
+
+    <div class="section-head"><h2 id="head-vat-inv">Invoices With VAT</h2></div>
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Invoice</th><th>Issued</th><th>Client</th><th>Status</th><th class="rep-num">Net</th><th class="rep-num">VAT</th><th class="rep-num">Total</th><th class="rep-num">Balance</th></tr>
+    </thead><tbody id="tbl-vat-invoices"></tbody></table></div>
+
+    <div class="section-head"><h2 id="head-nonvat-inv">Invoices Without VAT</h2></div>
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Invoice</th><th>Issued</th><th>Client</th><th>Status</th><th class="rep-num">Total</th><th class="rep-num">Paid</th><th class="rep-num">Balance</th></tr>
+    </thead><tbody id="tbl-nonvat-invoices"></tbody></table></div>
+  </section>
+
+  <!-- TAB 2: JOBS & GPS TRACKING LOG -->
+  <section id="tab-jobs" hidden>
+    <div class="rep-controls">
+      <label style="flex:1;min-width:260px;">Search Jobs (name, email, reference, date, time, vehicle, corporate account)
+        <input id="jobs-report-search" type="search" placeholder="e.g. makiko.thomas@suntory.com, GA-3AUUS, S-Class, 2026-12-02, Suntory…">
+      </label>
+      <button type="button" id="btn-search-jobs">Search</button>
+    </div>
+
+    <div id="job-detail-card" class="card" hidden>
+      <div class="section-head" style="margin-top:0;">
+        <div>
+          <h2 id="jd-title" style="margin:0;">Job Audit &amp; GPS Map</h2>
+          <p id="jd-sub" style="margin:4px 0 0;color:#52645a;"></p>
+        </div>
+        <div class="actions no-print" style="margin:0;">
+          <button type="button" class="secondary" onclick="window.print()">Print / Save Map Snapshot</button>
+          <button type="button" class="secondary" id="btn-close-job-detail">Close</button>
+        </div>
+      </div>
+      <div id="job-audit-map"></div>
+      <p id="jd-map-note" style="font-size:12px;color:#52645a;margin:0 0 14px;"></p>
+      <div class="job-audit-grid">
+        <div>
+          <h3 id="jd-actions-heading">Actions Taken</h3>
+          <div id="jd-actions"></div>
+        </div>
+        <div>
+          <h3>Messages &amp; Confirmations</h3>
+          <div id="jd-messages"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Reference</th><th>Pickup Date/Time</th><th>Customer &amp; Email</th><th>Vehicle</th><th>Chauffeur</th><th>Status</th><th class="rep-num">Actions</th><th class="rep-num">Total</th></tr>
+    </thead><tbody id="tbl-jobs"></tbody></table></div>
+  </section>
+
+  <!-- TAB 3: USER ACTIVITY AUDIT LOG -->
+  <section id="tab-audit" hidden>
+    <div class="rep-controls">
+      <label>Filter by User (including deleted users)
+        <select id="audit-user-filter"><option value="">All users</option></select>
+      </label>
+      <label style="flex:1;min-width:220px;">Search activity (booking ref, message text, action)
+        <input id="audit-search" type="search" placeholder="Search actions, booking refs, messages…">
+      </label>
+      <button type="button" id="btn-refresh-audit">Refresh</button>
+    </div>
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Timestamp</th><th>User</th><th>Action</th><th>Target</th><th>Details</th></tr>
+    </thead><tbody id="tbl-audit"></tbody></table></div>
+  </section>
+
+  <!-- TAB 4: ADMIN USERS -->
+  <section id="tab-users" hidden>
+    <form id="user-create-form" class="card">
+      <h2>Add Dispatch User</h2>
+      <p style="margin:0 0 12px;color:#52645a;font-size:14px;">Staff users can operate Dispatch bookings &amp; fleet without seeing Invoicing, Reports, or User settings. Only Admin accounts can access Invoicing &amp; Reports.</p>
+      <div class="fields">
+        <label>Full Name<input name="display_name" required maxlength="120" placeholder="e.g. Sarah Ops"></label>
+        <label>Username / Email<input name="username" required maxlength="80" placeholder="e.g. sarah"></label>
+        <label>Password (min 6 chars)<input name="password" type="password" required minlength="6" maxlength="100" autocomplete="new-password"></label>
+        <label>Role
+          <select name="role">
+            <option value="staff">Staff Dispatcher (No Invoices/Reports)</option>
+            <option value="admin">Admin (Full Access)</option>
+          </select>
+        </label>
+      </div>
+      <div class="actions"><button type="submit">Create / Update User</button></div>
+    </form>
+
+    <div class="section-head"><h2>System Users</h2></div>
+    <div class="rep-table-wrap"><table class="rep-table"><thead>
+      <tr><th>Name</th><th>Username</th><th>Role</th><th>Status</th><th>Created</th><th>Action</th></tr>
+    </thead><tbody id="tbl-users"></tbody></table></div>
+  </section>
+</main>
+</body>
+</html>
