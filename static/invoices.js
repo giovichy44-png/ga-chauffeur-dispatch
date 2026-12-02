@@ -107,6 +107,7 @@ function previewInvoice(invoice) {
   download.textContent = 'Open PDF in new tab';
   const controls = [download, button('Back to invoices', () => show('invoices'))];
   if (!invoice.archived_at && invoice.delivery !== 'sending') controls.push(button(invoice.delivery === 'sent' ? 'Revise invoice' : 'Edit invoice', () => editInvoice(invoice)));
+  controls.push(button('Duplicate invoice', () => duplicateInvoice(invoice)));
   if (!invoice.archived_at && invoice.balance_pence > 0) controls.push(button('Record payment or deduction', () => openPayment(invoice)));
   if (invoice.checkout_session) controls.push(button('Refresh card status', async () => {
     await api('sync-payment', {id:invoice.id});
@@ -131,6 +132,7 @@ function renderInvoices() {
   $('invoice-list').replaceChildren(...invoices.map(invoice => {
     const controls = [button('View PDF', () => previewInvoice(invoice))];
     if (!invoice.archived_at && invoice.delivery !== 'sending') controls.push(button(invoice.delivery === 'sent' ? 'Revise' : 'Edit', () => editInvoice(invoice)));
+    controls.push(button('Duplicate', () => duplicateInvoice(invoice)));
     controls.push(button(invoice.archived_at ? 'Restore' : 'Delete invoice', () => changeInvoiceArchive(invoice)));
     if (!invoice.archived_at && !invoiceSendIssue(invoice)) controls.push(button(invoice.delivery === 'sent' ? 'Email another copy' : 'Email invoice', () => sendInvoice(invoice)));
     if (!invoice.archived_at && invoice.balance_pence > 0) controls.push(button('Record payment', () => openPayment(invoice)));
@@ -304,6 +306,25 @@ function updateDueDate() {
     form.elements.due.value = due.toISOString().slice(0, 10);
   }
   $('invoice-due-label').textContent = form.elements.due.value ? 'Due ' + form.elements.due.value : '';
+}
+
+function duplicateInvoice(invoice) {
+  if (!invoice) return;
+  const copy = {
+    ...invoice,
+    id: '',
+    issued: state.today,
+    due: state.today,
+    delivery: 'draft',
+    paid: 0,
+    paid_pence: 0,
+    deducted_pence: 0,
+    balance_pence: invoice.total_pence
+  };
+  editInvoice(copy);
+  $('editor-title').textContent = 'Duplicate of ' + code(invoice.id) + ' (New draft)';
+  $('create-invoice').textContent = 'Create invoice and view PDF';
+  notice('Duplicated ' + code(invoice.id) + ' as a new draft. Review and save to create.');
 }
 
 function editInvoice(invoice = {}) {

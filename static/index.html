@@ -249,6 +249,15 @@
               <option value="Hourly chauffeur service">Hourly chauffeur service (As Directed)</option>
             </select>
 
+            <!-- Saved Client / Corporate Account Picker -->
+            <div class="field" style="margin-bottom: 12px;">
+              <label for="f-client-select">Select Existing Client or Corporate Account (optional)</label>
+              <select id="f-client-select">
+                <option value="">— Enter new passenger details below —</option>
+              </select>
+              <div id="f-corporate-detected" style="display:none; margin-top:6px; padding:7px 10px; border-radius:6px; background:rgba(16,185,129,0.14); border:1px solid rgba(52,211,153,0.45); color:#34d399; font-size:12px; font-weight:600;"></div>
+            </div>
+
             <!-- Customer Details -->
             <div class="form-group-grid two-col">
               <div class="field">
@@ -506,10 +515,16 @@
         </div>
 
         <div class="outbox-card">
-          <div class="outbox-header">
+          <div class="outbox-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap;">
             <div>
               <h2>Sent Customer Confirmations &amp; Tax Invoices</h2>
-              <p>Automated confirmations and tax invoices sent from <strong>enquiries@gachauffeurs.co.uk</strong>.</p>
+              <p>Complete log of confirmations and invoices sent from <strong>enquiries@gachauffeurs.co.uk</strong> (every emailed invoice also sends a BCC copy to enquiries@gachauffeurs.co.uk).</p>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <button type="button" class="pill-btn active" data-outbox-filter="ALL" onclick="setOutboxFilter('ALL', this)">All Sent</button>
+              <button type="button" class="pill-btn" data-outbox-filter="INVOICE" onclick="setOutboxFilter('INVOICE', this)">Invoices</button>
+              <button type="button" class="pill-btn" data-outbox-filter="CONFIRMATION" onclick="setOutboxFilter('CONFIRMATION', this)">Confirmations</button>
+              <input type="search" id="outbox-search" placeholder="Filter by email, ref, or subject…" oninput="renderOutboxTable()" style="padding:6px 10px; font-size:12px; min-width:210px;">
             </div>
           </div>
 
@@ -518,8 +533,9 @@
               <thead>
                 <tr>
                   <th>STATUS</th>
+                  <th>TYPE</th>
                   <th>RECIPIENT</th>
-                  <th>JOB REFERENCE</th>
+                  <th>REFERENCE</th>
                   <th>SUBJECT</th>
                   <th>SENT AT</th>
                   <th>ACTION</th>
@@ -977,6 +993,6 @@
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
-  <script src="app.js?v=dispatch-20261202"></script>
+  <script src="app.js?v=dispatch-20261202b"></script>
 </body>
 </html>
