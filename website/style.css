@@ -60,6 +60,16 @@ gmp-place-autocomplete{display:block;width:100%;color-scheme:light;background:wh
 .rr-gallery{padding-top:0}.rr-stage{background:#fff;aspect-ratio:16/9}.rr-stage img{display:block;width:100%;height:100%;object-fit:contain}.rr-thumbs{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-top:20px}.rr-thumbs button{padding:0;background:white;border:1px solid #bbc2b8;cursor:pointer}.rr-thumbs button[aria-pressed=true]{outline:2px solid #5d6a5b;outline-offset:2px}.rr-thumbs img{display:block;width:100%;aspect-ratio:16/9;object-fit:contain}.rr-details{display:grid;grid-template-columns:1.5fr 1fr;gap:60px;margin-top:60px}@media(max-width:800px){.rr-thumbs{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.rr-details{grid-template-columns:1fr;gap:30px;margin-top:40px}}@media(min-width:1200px){.fleet-cards{grid-template-columns:repeat(3,minmax(0,1fr))}.fleet-card-copy h2{font-size:36px}}
 /* Image containers must be allowed to shrink with their grid or flex column. */
 .fleet-card,.card-image,.vehicle-image,#gallery-image,.gallery-stage{min-width:0;max-width:100%}
+.fleet-card{display:flex;flex-direction:column}
+.fleet-card-copy{display:flex;flex-direction:column;flex:1}
+.fleet-card-copy .colour-label{margin-top:auto;padding-top:16px}
+.fleet-card-copy .button{align-self:flex-start}
+.rr-colour-bar{display:flex;gap:10px;margin:0 0 18px;flex-wrap:wrap}
+.rr-colour-bar button{display:inline-flex;align-items:center;gap:8px;padding:9px 16px;background:#fff;border:1px solid #bbc2b8;color:#171c1c;font-size:13px;font-weight:600;cursor:pointer;border-radius:3px}
+.rr-colour-bar button[aria-pressed="true"]{background:#171c1c;color:#fff;border-color:#171c1c}
+.rr-colour-bar .swatch{width:14px;height:14px;border-radius:50%;display:inline-block;border:1px solid rgba(0,0,0,.25)}
+.rr-colour-bar .swatch.black{background:#15181a}
+.rr-colour-bar .swatch.silver{background:linear-gradient(135deg,#e2e5e8,#9ba3ab)}
 .generated img{max-width:100%;object-fit:contain}
 @media(max-width:800px){
   .hero>img{flex-shrink:0;max-width:100%}
