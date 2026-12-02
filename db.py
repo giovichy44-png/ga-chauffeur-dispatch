@@ -96,7 +96,8 @@ def init_db():
         ("docs_verified", "INTEGER DEFAULT 1"),
         ("driver_pin", "TEXT DEFAULT '1234'"),
         ("driver_token", "TEXT DEFAULT ''"),
-        ("call_sign", "TEXT")
+        ("call_sign", "TEXT"),
+        ("archived_at", "TEXT")
     ]
     for col_name, col_def in ch_cols_to_add:
         if col_name not in existing_ch_cols:
@@ -299,9 +300,46 @@ def init_db():
     """)
 
     log_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(action_logs)")}
-    for name in ("request_ip", "network_trace"):
+    for name, col_type in (
+        ("request_ip", "TEXT"),
+        ("network_trace", "TEXT"),
+        ("lat", "REAL"),
+        ("lng", "REAL"),
+        ("pickup_dist_mi", "REAL"),
+        ("dropoff_dist_mi", "REAL"),
+    ):
         if name not in log_columns:
-            cursor.execute(f"ALTER TABLE action_logs ADD COLUMN {name} TEXT")
+            cursor.execute(f"ALTER TABLE action_logs ADD COLUMN {name} {col_type}")
+
+    # Dispatch Users (Admin + Staff) and User Activity Audit Logs
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS dispatch_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'staff',
+        password_hash TEXT NOT NULL,
+        session_token TEXT UNIQUE,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        deleted_at TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS user_audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        username TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'staff',
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL DEFAULT '',
+        target_ref TEXT NOT NULL DEFAULT '',
+        details TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+    )
+    """)
 
     # System Settings Table
     cursor.execute("""

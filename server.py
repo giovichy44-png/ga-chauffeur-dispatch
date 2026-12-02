@@ -28,6 +28,7 @@ import hmac
 import html
 import ipaddress
 import urllib.request
+from zoneinfo import ZoneInfo
 import urllib.parse
 import urllib.error
 from email.mime.text import MIMEText
@@ -48,6 +49,7 @@ import dispatch_invoices
 import dispatch_fleet
 import booking_pdf
 import invoice_pdf
+import dispatch_reports
 import quote_service
 import flight_monitor
 from prepared_pricing.zone_quote import QuoteUnavailable
@@ -329,30 +331,98 @@ DISPATCH_USERS = os.environ.get("DISPATCH_USERS", "")
 def get_auth_token():
     return hashlib.sha256(f"{DISPATCH_ADMIN_USER}:{DISPATCH_ADMIN_PASS}".encode("utf-8")).hexdigest()
 
-def check_credentials(username, password):
+
+def hash_user_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt.encode("utf-8"), 120000).hex()
+    return f"{salt}${dk}"
+
+
+def verify_user_password(password, stored_hash):
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    salt, expected = stored_hash.split("$", 1)
+    actual = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt.encode("utf-8"), 120000).hex()
+    return secrets.compare_digest(actual, expected)
+
+
+def authenticate_user(username, password):
+    username = str(username or "").strip()
+    password = str(password or "")
     if username == DISPATCH_ADMIN_USER and password == DISPATCH_ADMIN_PASS:
-        return True
+        return {
+            "id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin",
+            "role": "admin", "token": get_auth_token(),
+        }
     if DISPATCH_USERS:
         for entry in DISPATCH_USERS.split(","):
             if ":" in entry:
                 u, p = entry.strip().split(":", 1)
                 if username == u and password == p:
-                    return True
-    return False
+                    return {
+                        "id": 0, "username": u, "display_name": u,
+                        "role": "admin", "token": get_auth_token(),
+                    }
+    try:
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatch_users WHERE lower(username)=lower(?) AND active=1 AND deleted_at IS NULL",
+                (username,),
+            ).fetchone()
+            if row and verify_user_password(password, row["password_hash"]):
+                token = row["session_token"] or f"usr_{secrets.token_urlsafe(24)}"
+                if not row["session_token"]:
+                    conn.execute("UPDATE dispatch_users SET session_token=? WHERE id=?", (token, row["id"]))
+                return {
+                    "id": row["id"], "username": row["username"],
+                    "display_name": row["display_name"], "role": row["role"] or "staff",
+                    "token": token,
+                }
+    except Exception:
+        pass
+    return None
 
-def check_auth(headers, query=None):
-    expected = get_auth_token()
 
+def check_credentials(username, password):
+    return authenticate_user(username, password) is not None
+
+
+def _lookup_token_user(token):
+    token = str(token or "").strip()
+    if not token:
+        return None
+    if token == get_auth_token() or token == DISPATCH_ADMIN_PASS:
+        return {"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin", "role": "admin"}
+    if token.startswith("usr_"):
+        try:
+            with db.get_connection() as conn:
+                row = conn.execute(
+                    "SELECT id, username, display_name, role FROM dispatch_users WHERE session_token=? AND active=1 AND deleted_at IS NULL",
+                    (token,),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        except Exception:
+            pass
+    return None
+
+
+def resolve_auth_user(headers, query=None):
     # 0. Check query auth_token (used for instant iPhone PWA token restore)
     if query:
         q_tok = (query.get("auth_token") or [""])[0].strip()
-        if q_tok and q_tok == expected:
-            return True
+        user = _lookup_token_user(q_tok)
+        if user:
+            return user
 
     # 1. Check Cookie
     cookie_str = headers.get("Cookie", "")
-    if f"ga_dispatch_auth={expected}" in cookie_str:
-        return True
+    for part in cookie_str.split(";"):
+        piece = part.strip()
+        if piece.startswith("ga_dispatch_auth="):
+            user = _lookup_token_user(piece.split("=", 1)[1].strip())
+            if user:
+                return user
 
     # 2. Check Authorization Header (Basic or Bearer)
     auth_header = headers.get("Authorization", "")
@@ -361,16 +431,119 @@ def check_auth(headers, query=None):
             decoded = base64.b64decode(auth_header[6:]).decode("utf-8")
             if ":" in decoded:
                 u, p = decoded.split(":", 1)
-                if check_credentials(u, p):
-                    return True
+                user = authenticate_user(u, p)
+                if user:
+                    return user
         except Exception:
             pass
     elif auth_header.startswith("Bearer "):
-        token = auth_header[7:].strip()
-        if token == expected or token == DISPATCH_ADMIN_PASS:
-            return True
+        user = _lookup_token_user(auth_header[7:].strip())
+        if user:
+            return user
 
-    return False
+    return None
+
+
+def check_auth(headers, query=None):
+    return resolve_auth_user(headers, query) is not None
+
+
+def is_admin_request(headers, query=None):
+    user = resolve_auth_user(headers, query)
+    if user:
+        return user.get("role") == "admin"
+    # Support unit tests that patch check_auth to return True without headers
+    return bool(check_auth(headers, query))
+
+
+def record_user_audit(conn, user, action, target_type="", target_ref="", details=""):
+    try:
+        u = user or {"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin", "role": "admin"}
+        conn.execute(
+            """INSERT INTO user_audit_logs(user_id, username, display_name, role, action, target_type, target_ref, details, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                u.get("id"),
+                str(u.get("username") or "admin")[:120],
+                str(u.get("display_name") or u.get("username") or "Admin")[:120],
+                str(u.get("role") or "staff")[:30],
+                str(action or "")[:80],
+                str(target_type or "")[:60],
+                str(target_ref or "")[:120],
+                str(details or "")[:1000],
+                datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+    except Exception:
+        pass
+
+
+def haversine_miles(lat1, lng1, lat2, lng2):
+    try:
+        lat1, lng1, lat2, lng2 = float(lat1), float(lng1), float(lat2), float(lng2)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat1) and math.isfinite(lng1) and math.isfinite(lat2) and math.isfinite(lng2)):
+        return None
+    r = 3958.8
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlng / 2) ** 2
+    return round(2 * r * math.asin(min(1.0, math.sqrt(a))), 2)
+
+
+def compute_live_locations(conn, now_london=None):
+    if now_london is None:
+        now_london = datetime.now(ZoneInfo("Europe/London")).replace(tzinfo=None)
+    rows = conn.execute("""
+        SELECT c.id, c.name, c.call_sign, COALESCE(b.vehicle_class, c.vehicle_class) AS vehicle_class, l.latitude, l.longitude, l.accuracy, l.heading,
+               COALESCE(l.updated_at >= ?, 0) AS location_live, l.updated_at, b.status AS job_status,
+               CASE WHEN b.status IN ('EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF') THEN b.id END AS journey_id,
+               b.confirmation_code AS journey_reference, b.updated_at AS journey_revision,
+               b.customer_name, b.pickup_datetime, b.pickup_address, b.dropoff_address,
+               b.pickup_lat, b.pickup_lng, b.dropoff_lat, b.dropoff_lng
+        FROM chauffeurs c
+        LEFT JOIN bookings b ON b.id = (
+            SELECT id FROM bookings
+            WHERE chauffeur_id = c.id AND status IN ('ASSIGNED', 'ACCEPTED', 'EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF')
+            ORDER BY CASE status
+                WHEN 'ON_BOARD' THEN 0 WHEN 'NEXT_STOP' THEN 0
+                WHEN 'ARRIVED' THEN 1 WHEN 'EN_ROUTE' THEN 2 WHEN 'DROPPED_OFF' THEN 2 ELSE 3 END,
+                updated_at DESC, id DESC LIMIT 1
+        )
+        LEFT JOIN chauffeur_live_locations l ON l.chauffeur_id = c.id
+          AND (l.booking_id = b.id OR (l.booking_id IS NULL AND l.updated_at >= ?))
+        WHERE c.archived_at IS NULL
+          AND (l.chauffeur_id IS NOT NULL OR b.status IN ('EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'))
+        ORDER BY c.name
+    """, (time.time() - 45, time.time() - 300)).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["distance_to_pickup_mi"] = None
+        item["eta_minutes_to_pickup"] = None
+        item["delay_minutes"] = 0
+        if item.get("latitude") is not None and item.get("pickup_lat") is not None:
+            crow_mi = haversine_miles(item["latitude"], item["longitude"], item["pickup_lat"], item["pickup_lng"])
+            if crow_mi is not None:
+                road_mi = round(crow_mi * 1.32, 2)
+                eta_min = max(1, int(round(road_mi * 2.6)))  # ~23 mph London/arterial avg
+                item["distance_to_pickup_mi"] = road_mi
+                item["eta_minutes_to_pickup"] = eta_min
+                if item.get("job_status") == "EN_ROUTE" and item.get("pickup_datetime"):
+                    p_raw = str(item["pickup_datetime"]).strip().replace("T", " ")[:16]
+                    for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M"):
+                        try:
+                            scheduled = datetime.strptime(p_raw, fmt)
+                            mins_until = (scheduled - now_london).total_seconds() / 60.0
+                            delay = round(eta_min - mins_until, 1)
+                            if delay > 1.0:
+                                item["delay_minutes"] = delay
+                            break
+                        except ValueError:
+                            continue
+        out.append(item)
+    return out
 
 POSTCODE_CACHE = {}
 
@@ -2338,10 +2511,115 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     self.send_json({"error": "Unauthorized. GA Dispatch is private."}, 401)
                     return
 
+        # Admin-only guard for Invoices, Reports, Users, and Audit Logs
+        admin_only_get = (
+            path in ("/invoices.html", "/reports.html")
+            or path.startswith("/api/dispatch/invoices")
+            or path.startswith("/api/dispatch/reports")
+            or path.startswith("/api/dispatch/users")
+            or path.startswith("/api/dispatch/audit-logs")
+        )
+        if admin_only_get and not is_admin_request(self.headers, query):
+            if path.startswith("/api/"):
+                self.send_json({"error": "Admin login required for Reports, Invoicing, and Users."}, 403)
+            else:
+                self.send_response(302)
+                self.send_header("Location", "/?admin_required=1")
+                self.end_headers()
+            return
+
+        if path == "/api/dispatch/users":
+            with db.get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT id, username, display_name, role, active, created_at, deleted_at FROM dispatch_users ORDER BY active DESC, id ASC"
+                ).fetchall()
+            users = [{"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin (Primary)", "role": "admin", "active": 1, "builtin": True, "created_at": "", "deleted_at": None}]
+            users.extend(dict(r) for r in rows)
+            self.send_json({"users": users}, cache_control="no-store")
+            return
+
+        if path == "/api/dispatch/audit-logs":
+            user_filter = (query.get("username") or [""])[0].strip().lower()
+            action_filter = (query.get("action") or [""])[0].strip().upper()
+            search_q = (query.get("q") or [""])[0].strip().lower()
+            with db.get_connection() as conn:
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT * FROM user_audit_logs ORDER BY id DESC LIMIT 500"
+                ).fetchall()]
+                deleted_map = {
+                    r["username"].lower(): r["deleted_at"]
+                    for r in conn.execute("SELECT username, deleted_at FROM dispatch_users WHERE deleted_at IS NOT NULL").fetchall()
+                }
+                all_actors = sorted({(r["username"], r["display_name"], bool(deleted_map.get(r["username"].lower()))) for r in rows})
+            filtered = []
+            for r in rows:
+                r["user_deleted"] = bool(deleted_map.get((r.get("username") or "").lower()))
+                if user_filter and (r.get("username") or "").lower() != user_filter:
+                    continue
+                if action_filter and (r.get("action") or "").upper() != action_filter:
+                    continue
+                if search_q:
+                    hay = " ".join(str(r.get(k) or "") for k in ("username", "display_name", "action", "target_ref", "details")).lower()
+                    if search_q not in hay:
+                        continue
+                filtered.append(r)
+            self.send_json({
+                "logs": filtered,
+                "actors": [{"username": u, "display_name": d, "deleted": del_flag} for u, d, del_flag in all_actors],
+            }, cache_control="no-store")
+            return
+
+        if path == "/api/dispatch/reports/financial":
+            period = (query.get("period") or ["month"])[0]
+            year = (query.get("year") or [None])[0]
+            quarter = (query.get("quarter") or [None])[0]
+            month = (query.get("month") or [None])[0]
+            half = (query.get("half") or [None])[0]
+            with db.get_connection() as conn:
+                report = dispatch_reports.build_financial_report(conn, period=period, year=year, quarter=quarter, month=month, half=half)
+            self.send_json(report, cache_control="no-store")
+            return
+
+        if path == "/api/dispatch/reports/pdf":
+            period = (query.get("period") or ["month"])[0]
+            year = (query.get("year") or [None])[0]
+            quarter = (query.get("quarter") or [None])[0]
+            month = (query.get("month") or [None])[0]
+            half = (query.get("half") or [None])[0]
+            with db.get_connection() as conn:
+                report = dispatch_reports.build_financial_report(conn, period=period, year=year, quarter=quarter, month=month, half=half)
+            pdf_bytes = dispatch_reports.build_report_pdf(report)
+            safe_label = re.sub(r"[^A-Za-z0-9_-]+", "-", report["summary"]["period_label"]).strip("-") or "report"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="GA-Report-{safe_label}.pdf"')
+            self.send_header("Content-Length", str(len(pdf_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(pdf_bytes)
+            return
+
+        if path == "/api/dispatch/reports/jobs":
+            q_str = (query.get("q") or [""])[0]
+            with db.get_connection() as conn:
+                jobs = dispatch_reports.search_jobs_report(conn, q_str)
+            self.send_json({"jobs": jobs, "count": len(jobs)}, cache_control="no-store")
+            return
+
+        if path == "/api/dispatch/reports/job-detail":
+            bid = (query.get("id") or [""])[0].strip()
+            with db.get_connection() as conn:
+                detail = dispatch_reports.job_audit_detail(conn, bid, maps_key=GOOGLE_PLACES_BROWSER_KEY)
+            if not detail:
+                self.send_json({"error": "Job not found."}, 404)
+                return
+            self.send_json(detail, cache_control="no-store")
+            return
+
         if path == "/api/dispatch/fleet":
             with db.get_connection() as conn:
                 profiles = conn.execute("""SELECT id,name,phone,email,pco_license,call_sign,docs_verified,fleet_vehicle_id,photo_jpeg
-                                          FROM chauffeurs ORDER BY call_sign""").fetchall()
+                                          FROM chauffeurs WHERE archived_at IS NULL ORDER BY call_sign""").fetchall()
                 vehicles = conn.execute("SELECT * FROM fleet_vehicles ORDER BY license_plate").fetchall()
             self.send_json({"chauffeurs": [dict(row) for row in profiles], "vehicles": [dict(row) for row in vehicles]},
                            cache_control="no-store")
@@ -2388,26 +2666,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/dispatch/live-locations":
             with db.get_connection() as conn:
-                rows = conn.execute("""
-                    SELECT c.id, c.name, c.call_sign, COALESCE(b.vehicle_class, c.vehicle_class) AS vehicle_class, l.latitude, l.longitude, l.accuracy, l.heading,
-                           COALESCE(l.updated_at >= ?, 0) AS location_live, l.updated_at, b.status AS job_status,
-                           CASE WHEN b.status IN ('EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF') THEN b.id END AS journey_id,
-                           b.confirmation_code AS journey_reference, b.updated_at AS journey_revision
-                    FROM chauffeurs c
-                    LEFT JOIN bookings b ON b.id = (
-                        SELECT id FROM bookings
-                        WHERE chauffeur_id = c.id AND status IN ('ASSIGNED', 'ACCEPTED', 'EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF')
-                        ORDER BY CASE status
-                            WHEN 'ON_BOARD' THEN 0 WHEN 'NEXT_STOP' THEN 0
-                            WHEN 'ARRIVED' THEN 1 WHEN 'EN_ROUTE' THEN 2 WHEN 'DROPPED_OFF' THEN 2 ELSE 3 END,
-                            updated_at DESC, id DESC LIMIT 1
-                    )
-                    LEFT JOIN chauffeur_live_locations l ON l.chauffeur_id = c.id
-                      AND (l.booking_id = b.id OR (l.booking_id IS NULL AND l.updated_at >= ?))
-                    WHERE l.chauffeur_id IS NOT NULL OR b.status IN ('EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF')
-                    ORDER BY c.name
-                """, (time.time() - 45, time.time() - 300)).fetchall()
-            self.send_json({"chauffeurs": [dict(row) for row in rows],
+                out = compute_live_locations(conn)
+            self.send_json({"chauffeurs": out,
                             "maps_key": GOOGLE_PLACES_BROWSER_KEY}, cache_control="no-store")
             return
 
@@ -2893,8 +3153,13 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 username = str(payload.get("username", "")).strip()
                 password = str(payload.get("password", ""))
 
-            if check_credentials(username, password):
-                token = get_auth_token()
+            user = authenticate_user(username, password)
+            if user:
+                token = user["token"]
+                with db.get_connection() as conn:
+                    record_user_audit(conn, user, "USER_LOGIN", "user", user["username"], f"Signed in ({user['role']})")
+                if is_form_post and return_to in ("/invoices.html", "/reports.html") and user["role"] != "admin":
+                    return_to = "/"
                 cookie_header = f"ga_dispatch_auth={token}; Path=/; SameSite=Lax; Max-Age=31536000"
                 if is_form_post:
                     self.send_response(303)
@@ -2902,7 +3167,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     self.send_header("Location", f"{return_to}?saved_token={token}" if return_to == "/" else return_to)
                     self.end_headers()
                     return
-                body = json.dumps({"success": True, "token": token}).encode("utf-8")
+                body = json.dumps({"success": True, "token": token, "role": user["role"], "display_name": user["display_name"]}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -3053,15 +3318,79 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                            200 if updated.rowcount else 404)
             return
 
+        if path.startswith("/api/dispatch/users/"):
+            if not is_admin_request(self.headers):
+                self.send_json({"error": "Admin login required to manage users."}, 403)
+                return
+            op = path.rsplit("/", 1)[-1]
+            actor = resolve_auth_user(self.headers)
+            if not isinstance(payload, dict):
+                self.send_json({"error": "Invalid user details."}, 400)
+                return
+            try:
+                with db.get_connection() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if op == "save":
+                        uname = str(payload.get("username") or "").strip().lower()
+                        dname = str(payload.get("display_name") or uname).strip()
+                        role = "admin" if payload.get("role") == "admin" else "staff"
+                        pw = str(payload.get("password") or "")
+                        if not uname or len(uname) < 2 or len(uname) > 80 or not re.fullmatch(r"[a-z0-9._@-]+", uname):
+                            raise ValueError("Enter a valid username (letters, numbers, ., _, @, -).")
+                        if uname == DISPATCH_ADMIN_USER.lower():
+                            raise ValueError("Cannot overwrite the built-in primary Admin username.")
+                        if len(pw) < 6:
+                            raise ValueError("Password must be at least 6 characters.")
+                        existing = conn.execute("SELECT id FROM dispatch_users WHERE lower(username)=?", (uname,)).fetchone()
+                        pw_hash = hash_user_password(pw)
+                        tok = f"usr_{secrets.token_urlsafe(24)}"
+                        now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+                        if existing:
+                            conn.execute(
+                                "UPDATE dispatch_users SET display_name=?, role=?, password_hash=?, session_token=?, active=1, deleted_at=NULL WHERE id=?",
+                                (dname, role, pw_hash, tok, existing["id"]),
+                            )
+                            uid = existing["id"]
+                            record_user_audit(conn, actor, "USER_UPDATED", "user", uname, f"Updated user {dname} ({role})")
+                        else:
+                            uid = conn.execute(
+                                "INSERT INTO dispatch_users(username, display_name, role, password_hash, session_token, active, created_at) VALUES (?,?,?,?,?,1,?)",
+                                (uname, dname, role, pw_hash, tok, now_ts),
+                            ).lastrowid
+                            record_user_audit(conn, actor, "USER_CREATED", "user", uname, f"Created user {dname} ({role})")
+                        self.send_json({"success": True, "id": uid})
+                        return
+                    elif op == "delete":
+                        uid = int(payload.get("id") or 0)
+                        row = conn.execute("SELECT id, username, display_name FROM dispatch_users WHERE id=?", (uid,)).fetchone()
+                        if not row:
+                            raise ValueError("User not found.")
+                        now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+                        conn.execute(
+                            "UPDATE dispatch_users SET active=0, session_token=NULL, deleted_at=? WHERE id=?",
+                            (now_ts, uid),
+                        )
+                        record_user_audit(conn, actor, "USER_DELETED", "user", row["username"], f"Deleted user {row['display_name']} (history preserved)")
+                        self.send_json({"success": True, "id": uid})
+                        return
+                    raise ValueError("Unknown user action.")
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+                return
+
         if path.startswith("/api/dispatch/fleet/"):
             self.handle_split_fleet(path.rsplit("/", 1)[-1], payload)
             return
 
         if path.startswith("/api/dispatch/invoices/"):
+            if not is_admin_request(self.headers):
+                self.send_json({"error": "Admin login required for Invoicing."}, 403)
+                return
             operation = path.rsplit("/", 1)[-1]
             if not isinstance(payload, dict):
                 self.send_json({"error": "Invalid invoice information."}, 400)
                 return
+            actor = resolve_auth_user(self.headers)
             try:
                 if operation == "send":
                     invoice_id = int(payload.get("id") or 0)
@@ -3070,6 +3399,9 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                         return send_smtp_email(to_email, subject, body, plain, pdf_attachment=pdf_attachment, bcc=archive_bcc)
                     sent, message = dispatch_invoices.deliver(db.get_connection, invoice_id, send_invoice_with_copy, invoice_pdf.build, invoice_card_url,
                                                                resend=payload.get("resend") is True)
+                    with db.get_connection() as aconn:
+                        record_user_audit(aconn, actor, "INVOICE_EMAILED", "invoice", dispatch_invoices.number(invoice_id),
+                                          "Sent invoice email" if sent else f"Invoice send failed: {message}")
                     self.send_json({"success": True} if sent else {"error": message}, 200 if sent else 409)
                     return
                 with db.get_connection() as conn:
@@ -3233,6 +3565,13 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Message is too long."}, 413)
                 return
             response, status = customer_chat.handle(payload, dispatch=True)
+            if status == 200 and isinstance(payload, dict) and payload.get("action") == "send":
+                with db.get_connection() as aconn:
+                    record_user_audit(
+                        aconn, resolve_auth_user(self.headers), "CUSTOMER_MESSAGE_SENT",
+                        "booking", str(payload.get("code") or response.get("code") or ""),
+                        f"Message to customer: {str(payload.get('message') or '')[:250]}",
+                    )
             self.send_json(response, status)
             return
 
@@ -3522,7 +3861,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         """)
         bookings = [dict(r) for r in cursor.fetchall()]
 
-        cursor.execute("SELECT * FROM chauffeurs ORDER BY id ASC")
+        cursor.execute("SELECT * FROM chauffeurs WHERE archived_at IS NULL ORDER BY id ASC")
         chauffeurs = [{key: row[key] for key in row.keys() if key != "photo_jpeg"} for row in cursor.fetchall()]
 
         confirmations = fetch_unified_email_log(conn, limit=200)
@@ -3544,6 +3883,9 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         pending_alerts = booking_alerts.pending(conn)
         corporate_accounts = list_corporate_accounts(conn)
+        live_rows = compute_live_locations(conn)
+        delay_alerts = [row for row in live_rows if (row.get("delay_minutes") or 0) > 1.0]
+        current_user = resolve_auth_user(self.headers) or {"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin", "role": "admin"}
         conn.close()
         self.send_json({
             "bookings": bookings,
@@ -3552,7 +3894,13 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "invoice_clients": invoice_clients,
             "driver_messages": driver_messages,
             "pending_alerts": pending_alerts,
+            "delay_alerts": delay_alerts,
             "corporate_accounts": corporate_accounts,
+            "current_user": {
+                "username": current_user.get("username"),
+                "display_name": current_user.get("display_name"),
+                "role": current_user.get("role", "admin"),
+            },
             "unread_customer_messages": customer_chat.unread_count()
         })
 
@@ -4460,7 +4808,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "status": booking_status
         })
 
-    def log_booking_action(self, conn, booking_id, chauffeur_id, action, actor, details):
+    def log_booking_action(self, conn, booking_id, chauffeur_id, action, actor, details, *, lat=None, lng=None, pickup_dist_mi=None, dropoff_dist_mi=None):
         connection_ip = getattr(self, "client_address", ("",))[0]
         headers = getattr(self, "headers", {})
         trace = str(headers.get("Rndr-Id") or headers.get("CF-Ray") or "")[:100]
@@ -4470,12 +4818,26 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             observed_ip = str(ipaddress.ip_address(forwarded if trace and forwarded else connection_ip))
         except ValueError:
             observed_ip = None
+        auth_user = resolve_auth_user(headers) if headers else None
+        effective_actor = actor
+        if auth_user and str(actor or "").lower().startswith(("dispatch", "dispatcher")):
+            effective_actor = f"{auth_user['display_name']} ({auth_user['username']})"
         conn.execute("""
             INSERT INTO action_logs (booking_id, chauffeur_id, action, actor, details, timestamp,
-                                     request_ip, network_trace)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (booking_id, chauffeur_id, action, actor, details,
-              datetime.now(timezone.utc).isoformat(timespec="seconds"), observed_ip, trace or None))
+                                     request_ip, network_trace, lat, lng, pickup_dist_mi, dropoff_dist_mi)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (booking_id, chauffeur_id, action, effective_actor, details,
+              datetime.now(timezone.utc).isoformat(timespec="seconds"), observed_ip, trace or None,
+              lat, lng, pickup_dist_mi, dropoff_dist_mi))
+        if auth_user and not str(actor or "").startswith("Driver"):
+            b_ref = booking_id
+            try:
+                b_row = conn.execute("SELECT confirmation_code FROM bookings WHERE id=?", (booking_id,)).fetchone()
+                if b_row and b_row["confirmation_code"]:
+                    b_ref = b_row["confirmation_code"]
+            except Exception:
+                pass
+            record_user_audit(conn, auth_user, f"BOOKING_{action}", "booking", str(b_ref or ""), str(details or ""))
 
     def handle_edit_booking(self, booking_id, payload):
         conn = db.get_connection()
@@ -5607,16 +5969,27 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             ))
 
         log_details = details
-        if acting_driver_id and action in ("EN_ROUTE_PICKUP", "COMPLETED"):
+        act_lat = act_lng = act_pdist = act_ddist = None
+        if chauffeur_id:
             fix = cursor.execute("""
                 SELECT latitude, longitude FROM chauffeur_live_locations
                 WHERE chauffeur_id = ? AND updated_at >= ?
-            """, (chauffeur_id, time.time() - 15)).fetchone()
-            log_details += (
-                f" GPS: {fix['latitude']:.6f}, {fix['longitude']:.6f}."
-                if fix else " No recent GPS fix at the time of this action."
-            )
-        self.log_booking_action(conn, booking_id, chauffeur_id, action, actor, log_details)
+            """, (chauffeur_id, time.time() - 180)).fetchone()
+            if fix:
+                act_lat, act_lng = fix["latitude"], fix["longitude"]
+                act_pdist = haversine_miles(act_lat, act_lng, booking.get("pickup_lat"), booking.get("pickup_lng"))
+                act_ddist = haversine_miles(act_lat, act_lng, booking.get("dropoff_lat"), booking.get("dropoff_lng"))
+                if acting_driver_id and action in ("EN_ROUTE_PICKUP", "ARRIVED", "ON_BOARD", "DROPPED_OFF", "COMPLETED"):
+                    dist_parts = []
+                    if act_pdist is not None:
+                        dist_parts.append(f"{act_pdist:.2f} mi from pickup")
+                    if act_ddist is not None:
+                        dist_parts.append(f"{act_ddist:.2f} mi from drop-off")
+                    log_details += f" GPS: {act_lat:.6f}, {act_lng:.6f}" + (f" ({', '.join(dist_parts)})." if dist_parts else ".")
+            elif acting_driver_id and action in ("EN_ROUTE_PICKUP", "COMPLETED"):
+                log_details += " No recent GPS fix at the time of this action."
+        self.log_booking_action(conn, booking_id, chauffeur_id, action, actor, log_details,
+                                lat=act_lat, lng=act_lng, pickup_dist_mi=act_pdist, dropoff_dist_mi=act_ddist)
 
         invoice = None
         if action == "COMPLETED":
@@ -5929,10 +6302,10 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         conn = db.get_connection()
         cursor = conn.cursor()
 
-        sql = "SELECT * FROM chauffeurs"
+        sql = "SELECT * FROM chauffeurs WHERE archived_at IS NULL"
         params = []
         if status_filter != "ALL":
-            sql += " WHERE status = ?"
+            sql += " AND status = ?"
             params.append(status_filter)
 
         sql += " ORDER BY id ASC"
@@ -5976,6 +6349,25 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     if not profile:
                         raise ValueError("Chauffeur profile not found.")
                     saved = profile["driver_pin"] if profile["driver_pin"] != "1234" else ""
+                elif operation == "chauffeur-delete":
+                    cid = str(payload.get("id") or "").strip()
+                    profile = conn.execute("SELECT id, name, call_sign FROM chauffeurs WHERE id=? AND archived_at IS NULL", (cid,)).fetchone()
+                    if not profile:
+                        raise ValueError("Chauffeur profile not found.")
+                    active_job = conn.execute(
+                        "SELECT confirmation_code FROM bookings WHERE chauffeur_id=? AND status IN ('ASSIGNED','ACCEPTED','EN_ROUTE','ARRIVED','ON_BOARD','NEXT_STOP','DROPPED_OFF') LIMIT 1",
+                        (cid,),
+                    ).fetchone()
+                    if active_job:
+                        raise ValueError(f"Unallocate booking {active_job['confirmation_code']} before deleting this chauffeur.")
+                    now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+                    conn.execute(
+                        "UPDATE chauffeurs SET archived_at=?, status='OFFLINE', active_booking_id=NULL, fleet_vehicle_id=NULL, driver_token='' WHERE id=?",
+                        (now_ts, cid),
+                    )
+                    conn.execute("DELETE FROM chauffeur_live_locations WHERE chauffeur_id=?", (cid,))
+                    record_user_audit(conn, resolve_auth_user(self.headers), "CHAUFFEUR_DELETED", "chauffeur", profile["call_sign"] or cid, f"Deleted chauffeur {profile['name']}")
+                    saved = cid
                 elif operation == "vehicle":
                     saved = dispatch_fleet.save_vehicle(conn, payload, vehicle_tier_key)
                 elif operation == "assignment":
@@ -6194,7 +6586,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         conn = db.get_connection()
         cursor = conn.cursor()
-        row = cursor.execute("SELECT id, driver_pin, driver_token FROM chauffeurs WHERE call_sign = ?",
+        row = cursor.execute("SELECT id, driver_pin, driver_token FROM chauffeurs WHERE call_sign = ? AND archived_at IS NULL",
                              (identifier.upper(),)).fetchone()
         if not row or not row["driver_pin"] or not secrets.compare_digest(pin.encode(), row["driver_pin"].encode()):
             conn.close()
@@ -6221,7 +6613,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             return
         conn = db.get_connection()
         cursor = conn.cursor()
-        ch_row = cursor.execute("SELECT * FROM chauffeurs WHERE driver_token = ?", (token,)).fetchone()
+        ch_row = cursor.execute("SELECT * FROM chauffeurs WHERE driver_token = ? AND archived_at IS NULL", (token,)).fetchone()
         if not ch_row:
             conn.close()
             self.send_json({"error": "Invalid driver token"}, 401)
@@ -6311,7 +6703,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             return
         conn = db.get_connection()
         cursor = conn.cursor()
-        ch_row = cursor.execute("SELECT * FROM chauffeurs WHERE driver_token = ?", (token,)).fetchone()
+        ch_row = cursor.execute("SELECT * FROM chauffeurs WHERE driver_token = ? AND archived_at IS NULL", (token,)).fetchone()
         if not ch_row:
             conn.close()
             self.send_json({"error": "Invalid driver token"}, 401)
@@ -6378,11 +6770,14 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         conn = db.get_connection()
         cursor = conn.cursor()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        auth_user = resolve_auth_user(self.headers)
+        sender_label = auth_user["display_name"] if auth_user else "Dispatch Control"
         cursor.execute("""
             INSERT INTO driver_messages (chauffeur_id, booking_id, sender_role, sender_name, message, is_read, created_at)
-            VALUES (?, ?, 'DISPATCH', 'Dispatch Control', ?, 1, ?)
-        """, (ch_id, booking_id, message, now_str))
+            VALUES (?, ?, 'DISPATCH', ?, ?, 1, ?)
+        """, (ch_id, booking_id, sender_label, message, now_str))
         msg_id = cursor.lastrowid
+        record_user_audit(conn, auth_user, "DRIVER_MESSAGE_SENT", "chauffeur", str(ch_id), f"Message to driver: {message[:250]}")
         conn.commit()
         conn.close()
         msg_obj = {
