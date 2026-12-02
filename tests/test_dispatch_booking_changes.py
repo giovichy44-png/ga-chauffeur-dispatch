@@ -698,3 +698,111 @@ class DispatchBookingChanges(unittest.TestCase):
                     self.assertEqual(len(inv_logs), 1)
                     self.assertEqual(inv_logs[0]["recipient"], "repeat@example.invalid")
                     self.assertEqual(inv_logs[0]["reference"], dispatch_invoices.number(inv_id))
+
+    def test_admin_users_audit_reports_chauffeur_delete_and_delay_alerts(self):
+        import dispatch_reports, time
+        from datetime import datetime, timedelta
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "dispatch.db"
+            with patch.object(db, "DB_FILE", str(db_path)), \
+                 patch.dict(os.environ, {"SERVER_QUOTES_ENABLED": "off"}), \
+                 patch.object(server, "broadcast_event"):
+                db.init_db()
+                with db.get_connection() as conn:
+                    # 1. Multi-user auth, role check, and audit preservation after delete
+                    pw_hash = server.hash_user_password("StaffPass123!")
+                    conn.execute(
+                        "INSERT INTO dispatch_users (username, display_name, password_hash, role, active, created_at) VALUES (?, ?, ?, ?, 1, ?)",
+                        ("elena", "Elena Ops", pw_hash, "staff", "2026-12-01 09:00:00"),
+                    )
+                    conn.commit()
+                    auth_ok = server.authenticate_user("elena", "StaffPass123!")
+                    self.assertIsNotNone(auth_ok)
+                    self.assertEqual(auth_ok["role"], "staff")
+                    self.assertTrue(auth_ok["token"].startswith("usr_"))
+                    staff_headers = {"Cookie": f"ga_dispatch_auth={auth_ok['token']}"}
+                    self.assertFalse(server.is_admin_request(staff_headers))
+                    staff_user = server.resolve_auth_user(staff_headers)
+                    self.assertEqual(staff_user["username"], "elena")
+                    server.record_user_audit(conn, staff_user, "EDIT_BOOKING", target_type="booking", target_ref="GA-9001", details="Updated pickup notes")
+                    conn.commit()
+                    # Delete staff user -> cannot log in anymore, but audit log still holds Elena's actions
+                    conn.execute("UPDATE dispatch_users SET active = 0, deleted_at = ?, session_token = NULL WHERE username = ?", ("2026-12-02 10:00:00", "elena"))
+                    conn.commit()
+                    self.assertIsNone(server.authenticate_user("elena", "StaffPass123!"))
+                    self.assertIsNone(server.resolve_auth_user(staff_headers))
+                    audit_rows = conn.execute("SELECT * FROM user_audit_logs WHERE username = ?", ("elena",)).fetchall()
+                    self.assertEqual(len(audit_rows), 1)
+                    self.assertEqual(audit_rows[0]["action"], "EDIT_BOOKING")
+
+                    # 2. Financial report (VAT vs non-VAT, per-client, PDF generation)
+                    conn.execute("INSERT INTO invoice_clients (name, email, address) VALUES (?, ?, ?)",
+                                 ("Suntory Europe Limited", "makiko@example.invalid", "London"))
+                    cid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO invoices (client_id, client_name, client_email, client_address, issued, due, items, comments, subtotal_pence, discount_pence, vat_percent, vat_pence, total_pence, paid, delivery) "
+                        "VALUES (?, ?, ?, 'London', ?, ?, ?, '', ?, 0, ?, ?, ?, ?, 'sent')",
+                        (cid, "Suntory Europe Limited", "makiko@example.invalid", "2026-12-01", "2026-12-08", "[]", 50000, "20", 10000, 60000, 1),
+                    )
+                    conn.execute(
+                        "INSERT INTO invoices (client_id, client_name, client_email, client_address, issued, due, items, comments, subtotal_pence, discount_pence, vat_percent, vat_pence, total_pence, paid, delivery) "
+                        "VALUES (?, ?, ?, 'London', ?, ?, ?, '', ?, 0, '0', 0, ?, 0, 'draft')",
+                        (cid, "Suntory Europe Limited", "makiko@example.invalid", "2026-12-02", "2026-12-09", "[]", 30000, 30000),
+                    )
+                    # Add a booking + GPS action log + live location showing >1 min pickup delay
+                    conn.execute(
+                        "INSERT INTO chauffeurs (id, name, call_sign, phone, vehicle_model, vehicle_class, license_plate, status, lat, lng, current_zone, driver_pin) "
+                        "VALUES ('CH-DELAY', 'George Chauffeur', 'GA99', '+447000000000', 'Mercedes-Benz S-Class', 'mercedes_s_class', 'GA99 VIP', 'ACTIVE', 51.5074, -0.1278, 'Mayfair', 'SecretPass99')"
+                    )
+                    soon = (datetime.now() + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M")
+                    conn.execute(
+                        "INSERT INTO bookings (id, confirmation_code, customer_name, customer_email, customer_phone, pickup_address, dropoff_address, pickup_datetime, pickup_lat, pickup_lng, dropoff_lat, dropoff_lng, vehicle_class, fare_amount, total_fare, status, chauffeur_id, created_at, updated_at) "
+                        "VALUES ('BK-GPS1', 'GA-GPS1', 'Jose Minaya', 'jose@example.invalid', '+447111111111', 'Mayfair, London', 'Heathrow T5', ?, 51.5095, -0.1476, 51.4700, -0.4543, 'mercedes_s_class', 200, 240, 'EN_ROUTE', 'CH-DELAY', '2026-12-02 09:00:00', '2026-12-02 09:30:00')",
+                        (soon,),
+                    )
+                    conn.execute(
+                        "INSERT INTO action_logs (booking_id, chauffeur_id, action, actor, details, lat, lng, pickup_dist_mi, dropoff_dist_mi, timestamp) "
+                        "VALUES ('BK-GPS1', 'CH-DELAY', 'EN_ROUTE_PICKUP', 'George Chauffeur', 'En route to pickup', 51.5600, -0.2500, 5.6, 8.2, '2026-12-02 09:30:00')"
+                    )
+                    # Place driver ~12 miles away with pickup in 5 mins -> clearly > 1 min delayed
+                    conn.execute(
+                        "INSERT INTO chauffeur_live_locations (chauffeur_id, booking_id, latitude, longitude, accuracy, heading, updated_at) "
+                        "VALUES ('CH-DELAY', 'BK-GPS1', 51.6200, -0.3500, 10, 140, ?)",
+                        (time.time(),),
+                    )
+                    conn.commit()
+
+                    rep = dispatch_reports.build_financial_report(conn, period="all")
+                    self.assertEqual(rep["summary"]["total_invoices"], 2)
+                    self.assertEqual(len(rep["vat_invoices"]), 1)
+                    self.assertEqual(len(rep["non_vat_invoices"]), 1)
+                    self.assertEqual(rep["summary"]["total_pence"], 90000)
+                    pdf_bytes = dispatch_reports.build_report_pdf(rep)
+                    self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+                    jobs = dispatch_reports.search_jobs_report(conn, query="jose@example.invalid")
+                    self.assertEqual(len(jobs), 1)
+                    self.assertEqual(jobs[0]["id"], "BK-GPS1")
+                    self.assertEqual(jobs[0]["actions_count"], 1)
+
+                    detail = dispatch_reports.job_audit_detail(conn, "BK-GPS1")
+                    self.assertEqual(len(detail["actions"]), 1)
+                    self.assertAlmostEqual(detail["actions"][0]["pickup_dist_mi"], 5.6)
+
+                    # Delay detection (> 1 min late)
+                    live = server.compute_live_locations(conn, now_london=datetime.now())
+                    ch_live = next(r for r in live if r["id"] == "CH-DELAY")
+                    self.assertGreater(ch_live["delay_minutes"], 1.0)
+                    self.assertGreater(ch_live["distance_to_pickup_mi"], 5.0)
+
+                    # Soft-delete idle chauffeur vs active chauffeur
+                    conn.execute(
+                        "INSERT INTO chauffeurs (id, name, call_sign, phone, vehicle_model, vehicle_class, license_plate, status, lat, lng, current_zone, driver_pin) "
+                        "VALUES ('CH-IDLE', 'Idle Driver', 'GA98', '+447000000001', 'Mercedes-Benz V-Class', 'mercedes_v_class', 'GA98 VIP', 'AVAILABLE', 51.5074, -0.1278, 'Stanmore', 'SecretPass98')"
+                    )
+                    conn.commit()
+                    conn.execute("UPDATE chauffeurs SET archived_at = '2026-12-02 12:00:00' WHERE id = 'CH-IDLE'")
+                    conn.commit()
+                    active_ids = [r["id"] for r in conn.execute("SELECT id FROM chauffeurs WHERE archived_at IS NULL").fetchall()]
+                    self.assertNotIn("CH-IDLE", active_ids)
+                    self.assertIn("CH-DELAY", active_ids)
