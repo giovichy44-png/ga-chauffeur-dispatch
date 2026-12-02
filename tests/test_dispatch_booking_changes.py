@@ -649,3 +649,52 @@ class DispatchBookingChanges(unittest.TestCase):
         self.assertNotIn("Apologies, we had to change the chauffeur", html_initial)
         self.assertIn("Apologies, we had to change the chauffeur for this journey. Your new chauffeur details are below.", html_changed)
         self.assertIn("Apologies, we had to change the chauffeur for this journey. Your new chauffeur details are below.", text_changed)
+
+    def test_invoice_email_logging_and_same_email_multi_job_grouping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "dispatch.db"
+            with patch.object(db, "DB_FILE", str(db_path)), \
+                 patch.dict(os.environ, {"SERVER_QUOTES_ENABLED": "off"}), \
+                 patch.object(server, "check_auth", return_value=True), \
+                 patch.object(server, "send_smtp_email", return_value=(True, "Delivered")), \
+                 patch.object(server, "broadcast_event"):
+                db.init_db()
+                handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_create_booking"))
+                handler = handler_cls.__new__(handler_cls)
+                handler.headers = {}
+                handler.send_customer_confirmation = Mock(return_value=(True, "Sent."))
+                handler.send_json = Mock()
+
+                # Two bookings with the same non-corporate email before invoice is sent -> grouped into ONE open draft invoice
+                handler.handle_create_booking({
+                    "source": "DISPATCH_PORTAL", "customer_name": "Repeat Client",
+                    "customer_email": "repeat@example.invalid",
+                    "pickup_address": "Mayfair, London W1K", "dropoff_address": "Heathrow T5",
+                    "pickup_datetime": "2026-12-04 10:00", "vehicle_class": "mercedes_s_class",
+                })
+                first_body, first_code = handler.send_json.call_args.args
+                self.assertEqual(first_code, 201)
+                inv_id = first_body["booking"]["invoice_id"]
+
+                handler.handle_create_booking({
+                    "source": "DISPATCH_PORTAL", "customer_name": "Repeat Client",
+                    "customer_email": "repeat@example.invalid",
+                    "pickup_address": "Heathrow T5", "dropoff_address": "Mayfair, London W1K",
+                    "pickup_datetime": "2026-12-06 14:00", "vehicle_class": "mercedes_s_class",
+                })
+                second_body, second_code = handler.send_json.call_args.args
+                self.assertEqual(second_code, 201)
+                self.assertEqual(second_body["booking"]["invoice_id"], inv_id)
+
+                # Delivering the invoice logs it into sent_emails and surfaces in fetch_unified_email_log
+                sent, err = dispatch_invoices.deliver(
+                    db.get_connection, inv_id,
+                    lambda to, subj, html, plain="", **kw: (True, "Delivered via Resend"),
+                )
+                self.assertTrue(sent, err)
+                with db.get_connection() as conn:
+                    log_rows = server.fetch_unified_email_log(conn)
+                    inv_logs = [r for r in log_rows if r.get("category") == "INVOICE" and r.get("invoice_id") == inv_id]
+                    self.assertEqual(len(inv_logs), 1)
+                    self.assertEqual(inv_logs[0]["recipient"], "repeat@example.invalid")
+                    self.assertEqual(inv_logs[0]["reference"], dispatch_invoices.number(inv_id))

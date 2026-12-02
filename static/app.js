@@ -9,6 +9,8 @@ const App = {
   chauffeurs: [],
   confirmations: [],
   corporateAccounts: [],
+  invoiceClients: [],
+  outboxFilter: 'ALL',
   driverMessages: [],
   activeCommsChauffeurId: '',
   activeFilter: 'ACTIVE',
@@ -293,8 +295,10 @@ function hydrateFromLocalCache() {
       App.chauffeurs = cached.chauffeurs || [];
       App.confirmations = cached.confirmations || [];
       App.corporateAccounts = cached.corporateAccounts || [];
+      App.invoiceClients = cached.invoiceClients || [];
       updateTopCarCards();
       populateDriverSelectDropdown();
+      populateClientSelectDropdown();
       renderJobsList();
       renderFleetThinTable();
       renderOutboxTable();
@@ -391,6 +395,7 @@ async function loadData() {
       App.chauffeurs = data.chauffeurs || [];
       App.confirmations = data.confirmations || [];
       App.corporateAccounts = data.corporate_accounts || [];
+      App.invoiceClients = data.invoice_clients || [];
       App.driverMessages = data.driver_messages || [];
       App.pendingAlerts = data.pending_alerts || [];
       enableDispatchPush(document.getElementById('dispatch-phone-push'), true);
@@ -414,6 +419,7 @@ async function loadData() {
     checkIncomingDriverMessages(App.driverMessages);
     updateTopCarCards();
     populateDriverSelectDropdown();
+    populateClientSelectDropdown();
     renderJobsList();
     renderFleetThinTable();
     renderOutboxTable();
@@ -439,6 +445,63 @@ function populateDriverSelectDropdown() {
   ).join('');
   if (!App.chauffeurs.some(c => c.id === App.activeDriverCarId)) {
     App.activeDriverCarId = App.chauffeurs[0].id;
+  }
+}
+
+let lastClientSelectSig = '';
+function populateClientSelectDropdown() {
+  const sel = document.getElementById('f-client-select');
+  if (!sel) return;
+  const corps = (App.corporateAccounts || []).filter(c => c.active !== 0 && c.email);
+  const clients = (App.invoiceClients || []).filter(c => c.name || c.email);
+  const sig = JSON.stringify([corps.map(c => [c.company_name, c.contact_name, c.email]), clients.map(c => [c.id, c.name, c.email])]);
+  if (sig === lastClientSelectSig) return;
+  lastClientSelectSig = sig;
+  const currentVal = sel.value;
+  const corpEmails = new Set(corps.map(c => String(c.email || '').trim().toLowerCase()));
+  let html = '<option value="">— Enter new passenger details below —</option>';
+  if (corps.length) {
+    html += '<optgroup label="Corporate Accounts (Auto-Grouped Invoicing)">';
+    corps.forEach((c, idx) => {
+      const label = [c.company_name, c.contact_name && c.contact_name !== c.company_name ? c.contact_name : '', c.email ? `(${c.email})` : ''].filter(Boolean).join(' · ');
+      html += `<option value="corp:${idx}">${escapeHtml(label)}</option>`;
+    });
+    html += '</optgroup>';
+  }
+  if (clients.length) {
+    html += '<optgroup label="Saved Clients">';
+    clients.forEach((c) => {
+      const isCorp = c.email && corpEmails.has(String(c.email).trim().toLowerCase());
+      const label = [c.name, c.email ? `(${c.email})` : '', isCorp ? '[Corporate]' : ''].filter(Boolean).join(' ');
+      html += `<option value="client:${c.id}">${escapeHtml(label)}</option>`;
+    });
+    html += '</optgroup>';
+  }
+  sel.innerHTML = html;
+  if (currentVal) sel.value = currentVal;
+}
+
+function updateNewBookingCorporateDetection() {
+  const emailEl = document.getElementById('f-email');
+  const corpNameEl = document.getElementById('f-corporate-invoice-name');
+  const badge = document.getElementById('f-corporate-detected');
+  if (!emailEl || !badge) return;
+  const em = String(emailEl.value || '').trim().toLowerCase();
+  const match = em ? (App.corporateAccounts || []).find(c => c.active !== 0 && String(c.email || '').trim().toLowerCase() === em) : null;
+  if (match) {
+    if (corpNameEl && (!corpNameEl.value.trim() || corpNameEl.dataset.autoFilled === '1')) {
+      corpNameEl.value = match.company_name || match.contact_name || '';
+      corpNameEl.dataset.autoFilled = '1';
+    }
+    badge.style.display = 'block';
+    badge.textContent = `✓ Corporate Account detected (${match.company_name || match.email}) — booking will automatically group onto their open draft invoice.`;
+  } else {
+    if (corpNameEl && corpNameEl.dataset.autoFilled === '1') {
+      corpNameEl.value = '';
+      delete corpNameEl.dataset.autoFilled;
+    }
+    badge.style.display = 'none';
+    badge.textContent = '';
   }
 }
 
@@ -2253,6 +2316,48 @@ function initForm() {
   }
 
   const hourlyToggle = document.getElementById('f-hourly-toggle');
+  const clientSelect = document.getElementById('f-client-select');
+  const emailField = document.getElementById('f-email');
+  const nameField = document.getElementById('f-name');
+  const corpInvField = document.getElementById('f-corporate-invoice-name');
+
+  if (clientSelect) {
+    clientSelect.addEventListener('change', () => {
+      const val = clientSelect.value || '';
+      if (!val) {
+        updateNewBookingCorporateDetection();
+        return;
+      }
+      if (val.startsWith('corp:')) {
+        const idx = parseInt(val.slice(5), 10);
+        const corps = (App.corporateAccounts || []).filter(c => c.active !== 0 && c.email);
+        const corp = corps[idx];
+        if (corp) {
+          if (nameField) nameField.value = corp.contact_name || corp.company_name || '';
+          if (emailField) emailField.value = corp.email || '';
+          if (corpInvField) {
+            corpInvField.value = corp.company_name || corp.contact_name || '';
+            corpInvField.dataset.autoFilled = '1';
+          }
+        }
+      } else if (val.startsWith('client:')) {
+        const cid = val.slice(7);
+        const client = (App.invoiceClients || []).find(c => String(c.id) === cid);
+        if (client) {
+          if (nameField) nameField.value = client.name || '';
+          if (emailField) emailField.value = client.email || '';
+        }
+      }
+      updateNewBookingCorporateDetection();
+    });
+  }
+  if (emailField) {
+    emailField.addEventListener('input', updateNewBookingCorporateDetection);
+    emailField.addEventListener('change', updateNewBookingCorporateDetection);
+  }
+  if (corpInvField) {
+    corpInvField.addEventListener('input', () => { delete corpInvField.dataset.autoFilled; });
+  }
 
   // Automatic Service Type Detector
   function autoDetectServiceType() {
@@ -2683,29 +2788,53 @@ window.applySuggestion = function(field, text) {
 };
 
 // Render Outbox
+window.setOutboxFilter = function(filter, btn) {
+  App.outboxFilter = filter || 'ALL';
+  document.querySelectorAll('[data-outbox-filter]').forEach(b => b.classList.toggle('active', b === btn));
+  renderOutboxTable();
+};
+
 function renderOutboxTable() {
   const tbody = document.getElementById('outbox-table-body');
   if (!tbody) return;
 
-  if (App.confirmations.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; color: var(--text-muted); padding: 20px;">No sent emails logged yet.</td></tr>';
+  const filter = App.outboxFilter || 'ALL';
+  const query = String(document.getElementById('outbox-search')?.value || '').trim().toLowerCase();
+  const rows = (App.confirmations || []).filter(c => {
+    const cat = String(c.category || (c.channel === 'INVOICE' ? 'INVOICE' : 'CONFIRMATION')).toUpperCase();
+    if (filter !== 'ALL' && cat !== filter) return false;
+    if (query) {
+      const hay = [c.recipient, c.confirmation_code, c.reference, c.subject, c.sent_at, cat].join(' ').toLowerCase();
+      if (!hay.includes(query)) return false;
+    }
+    return true;
+  });
+
+  if (rows.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 20px;">No matching sent emails or invoices logged yet.</td></tr>';
     return;
   }
 
-  tbody.innerHTML = App.confirmations.map(c => {
+  tbody.innerHTML = rows.map(c => {
     const isFailed = String(c.status || '').toUpperCase().includes('FAIL');
     const statusLabel = isFailed ? 'Failed' : (c.status === 'PENDING' ? 'Sending' : 'Delivered');
     const statusColor = isFailed ? 'var(--status-red, #ef4444)' : 'var(--status-green)';
+    const isInvoice = String(c.category || c.channel || '').toUpperCase() === 'INVOICE';
+    const typeBadge = isInvoice
+      ? '<span style="background:rgba(201,184,148,0.18);border:1px solid var(--gold-accent);color:var(--gold-accent);font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">INVOICE</span>'
+      : '<span style="background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.4);color:#38bdf8;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">CONFIRMATION</span>';
+    const actionHtml = isInvoice && c.invoice_id
+      ? `<a class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; text-decoration:none;" href="/invoices.html?edit=${encodeURIComponent(c.invoice_id)}">Open Invoice</a>`
+      : `<button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="resendConf('${c.id}')">Resend</button>`;
     return `
     <tr>
       <td><span style="color: ${statusColor}; font-weight: 700;">${statusLabel}</span></td>
+      <td>${typeBadge}</td>
       <td><strong>${escapeHtml(c.recipient)}</strong></td>
-      <td><span style="font-family: var(--font-mono); color: var(--gold-accent);">${escapeHtml(c.confirmation_code || '-')}</span></td>
-      <td style="max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(c.subject)}</td>
+      <td><span style="font-family: var(--font-mono); color: var(--gold-accent);">${escapeHtml(c.reference || c.confirmation_code || '-')}</span></td>
+      <td style="max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</td>
       <td style="font-size: 11px; color: var(--text-dim);">${escapeHtml(c.sent_at)}</td>
-      <td>
-        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="resendConf('${c.id}')">Resend</button>
-      </td>
+      <td>${actionHtml}</td>
     </tr>
   `}).join('');
 }

@@ -270,6 +270,21 @@ def init_db():
     )
     """)
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS sent_emails (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL DEFAULT 'INVOICE',
+        reference TEXT NOT NULL DEFAULT '',
+        invoice_id INTEGER,
+        booking_id TEXT,
+        recipient TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'DELIVERED',
+        detail TEXT NOT NULL DEFAULT '',
+        sent_at TEXT NOT NULL
+    )
+    """)
+
     # Action Logs Table
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS action_logs (
