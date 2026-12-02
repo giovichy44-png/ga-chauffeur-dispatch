@@ -9,11 +9,12 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from booking_pdf import ASSETS, GOLD, INK, PAPER
-from dispatch_invoices import ENQUIRIES_EMAIL, bank_lines, invoice_dates, number, pounds, public_comments, uk_date
+from dispatch_invoices import ENQUIRIES_EMAIL, bank_lines, invoice_dates, number, pounds, profile_settings, public_comments, uk_date
 import json
 
 
 def build(invoice, settings, card_link=""):
+    effective = profile_settings(settings, invoice.get("payment_profile") or "primary")
     result = BytesIO()
     code = number(invoice["id"])
     document = SimpleDocTemplate(result, pagesize=A4, leftMargin=40, rightMargin=40,
@@ -43,7 +44,7 @@ def build(invoice, settings, card_link=""):
     logo.hAlign = "LEFT"
     banner = table([[logo, [paragraph("Invoice", 26, colors.white, "Times-Roman", True),
                            paragraph(code, 11, GOLD, right=True)]]], [width / 2, width / 2], INK)
-    vat_number = settings.get("vat_number") or os.environ.get("GA_VAT_REGISTRATION", "")
+    vat_number = effective.get("vat_number") or os.environ.get("GA_VAT_REGISTRATION", "")
     sender = [paragraph("GA Chauffeur Services Limited\n1 Glebe Road, Stanmore, HA7 4EJ", right=True),
               paragraph(f'<a href="mailto:{ENQUIRIES_EMAIL}" color="#366052"><u>{ENQUIRIES_EMAIL}</u></a>',
                         right=True, markup=True)]
@@ -82,7 +83,7 @@ def build(invoice, settings, card_link=""):
     if comments := public_comments(invoice):
         content.extend([Spacer(1, 12), paragraph(comments)])
     if invoice["balance_pence"]:
-        bank = bank_lines(settings)
+        bank = bank_lines(effective)
         if bank:
             content.extend([Spacer(1, 12), paragraph("BANK TRANSFER", 9, font="Helvetica-Bold"), paragraph("\n".join(bank))])
         if card_link:

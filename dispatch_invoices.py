@@ -62,6 +62,8 @@ def init(conn):
         conn.execute("ALTER TABLE invoices ADD COLUMN manually_edited INTEGER NOT NULL DEFAULT 0")
     if "archived_at" not in invoice_columns:
         conn.execute("ALTER TABLE invoices ADD COLUMN archived_at TEXT")
+    if "payment_profile" not in invoice_columns:
+        conn.execute("ALTER TABLE invoices ADD COLUMN payment_profile TEXT NOT NULL DEFAULT 'primary'")
     migrate_legacy_payments(conn)
 
 
@@ -71,7 +73,34 @@ def migrate_legacy_payments(conn):
         WHERE paid=1 AND total_pence>0 AND NOT EXISTS (SELECT 1 FROM invoice_payments p WHERE p.invoice_id=invoices.id)""")
 
 
-PAYMENT_FIELDS = ("account_name", "sort_code", "account_number", "bic", "iban", "vat_number", "card_link")
+PAYMENT_FIELDS = (
+    "account_name", "sort_code", "account_number", "bic", "iban", "vat_number", "card_link",
+    "secondary_label", "secondary_account_name", "secondary_sort_code", "secondary_account_number",
+    "secondary_bic", "secondary_iban", "secondary_card_link",
+)
+
+
+def profile_settings(settings, profile="primary"):
+    settings = settings or {}
+    if profile == "secondary":
+        return {
+            "account_name": settings.get("secondary_account_name", ""),
+            "sort_code": settings.get("secondary_sort_code", ""),
+            "account_number": settings.get("secondary_account_number", ""),
+            "bic": settings.get("secondary_bic", ""),
+            "iban": settings.get("secondary_iban", ""),
+            "vat_number": settings.get("vat_number", ""),
+            "card_link": settings.get("secondary_card_link", ""),
+        }
+    return {
+        "account_name": settings.get("account_name", ""),
+        "sort_code": settings.get("sort_code", ""),
+        "account_number": settings.get("account_number", ""),
+        "bic": settings.get("bic", ""),
+        "iban": settings.get("iban", ""),
+        "vat_number": settings.get("vat_number", ""),
+        "card_link": settings.get("card_link", ""),
+    }
 
 
 def preferences(conn):
@@ -80,13 +109,14 @@ def preferences(conn):
 
 def save_preferences(conn, payload):
     entries = {key: clean(payload.get(key), key.replace("_", " "), 250) for key in PAYMENT_FIELDS}
-    if entries["card_link"]:
-        url = urlsplit(entries["card_link"])
-        host = (url.hostname or "").lower()
-        if url.scheme != "https" or url.username or url.password or not (
-                host in ("buy.stripe.com", "checkout.stripe.com", "pay.sumup.com", "payment.sumup.com")
-                or host.endswith(".sumup.link") or host == "sumup.link"):
-            raise ValueError("Enter a hosted Stripe or SumUp payment link.")
+    for link_key in ("card_link", "secondary_card_link"):
+        if entries[link_key]:
+            url = urlsplit(entries[link_key])
+            host = (url.hostname or "").lower()
+            if url.scheme != "https" or url.username or url.password or not (
+                    host in ("buy.stripe.com", "checkout.stripe.com", "pay.sumup.com", "payment.sumup.com")
+                    or host.endswith(".sumup.link") or host == "sumup.link"):
+                raise ValueError("Enter a hosted Stripe or SumUp payment link.")
     conn.executemany("INSERT INTO invoice_preferences(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                      entries.items())
 
@@ -245,26 +275,27 @@ def manual_invoice(conn, data):
         raise ValueError("The discount cannot exceed the subtotal.")
     rate = decimal(data.get("vat_percent") or 0, "VAT rate", 100)
     vat = rounded(Decimal(subtotal - discount) * rate / 100)
+    payment_profile = "secondary" if data.get("payment_profile") == "secondary" else "primary"
     values = (client["id"], client["name"], client["email"], client["address"], issued.isoformat(), due.isoformat(),
               json.dumps(items), clean(data.get("comments"), "comments", 3000), discount, str(rate), vat, subtotal,
-              subtotal - discount + vat)
+              subtotal - discount + vat, payment_profile)
     if data.get("id"):
         old = conn.execute("SELECT * FROM invoices WHERE id=?", (data["id"],)).fetchone()
         if not old:
             raise ValueError("Invoice not found.")
         ledger = annotate(conn, old)
-        if values[-1] < ledger["paid_pence"] + ledger["deducted_pence"]:
+        if values[-2] < ledger["paid_pence"] + ledger["deducted_pence"]:
             raise ValueError("The invoice total cannot be less than payments and deductions already recorded.")
         result = conn.execute("""UPDATE invoices SET client_id=?, client_name=?, client_email=?, client_address=?,
                     issued=?, due=?, items=?, comments=?, discount_pence=?, vat_percent=?, vat_pence=?, subtotal_pence=?,
-                    total_pence=?, delivery='draft', manually_edited=1 WHERE id=? AND archived_at IS NULL AND delivery IN ('draft','review','failed','queued','sent')""",
+                    total_pence=?, payment_profile=?, delivery='draft', manually_edited=1 WHERE id=? AND archived_at IS NULL AND delivery IN ('draft','review','failed','queued','sent')""",
                               (*values, data["id"]))
         if not result.rowcount:
             raise ValueError("This invoice is currently being sent.")
         return data["id"]
     return conn.execute("""INSERT INTO invoices(client_id,client_name,client_email,client_address,issued,due,items,
-                         comments,discount_pence,vat_percent,vat_pence,subtotal_pence,total_pence)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""", values).lastrowid
+                         comments,discount_pence,vat_percent,vat_pence,subtotal_pence,total_pence,payment_profile)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values).lastrowid
 
 
 def uk_date(value):
@@ -532,7 +563,7 @@ def markup(invoice, *, printable=False, payment_details=None, card_link=""):
     comments = escape(public_comments(invoice)).replace("\n", "<br>")
     print_button = '<button onclick="window.print()">Print or save PDF</button>' if printable else ""
     address = escape(invoice["client_address"]).replace("\n", "<br>")
-    payment_details = payment_details or {}
+    payment_details = profile_settings(payment_details, invoice.get("payment_profile") or "primary")
     registration = escape(payment_details.get("vat_number") or os.environ.get("GA_VAT_REGISTRATION", "").strip())
     paid = invoice.get("paid_pence", invoice["total_pence"] if invoice["paid"] else 0)
     deductions = invoice.get("deducted_pence", 0)
@@ -585,7 +616,8 @@ def deliver(connection, invoice_id, sender, pdf_builder=None, card_url=None, *, 
             conn.execute("UPDATE invoices SET delivery='failed' WHERE id=?", (invoice_id,))
             return False, "A valid client email address is required."
         code = number(invoice_id)
-        link = settings.get("card_link") or (card_url(invoice) if card_url else "")
+        effective_settings = profile_settings(settings, invoice.get("payment_profile") or "primary")
+        link = effective_settings.get("card_link") or (card_url(invoice) if card_url else "")
         try:
             attachment = (code + ".pdf", pdf_builder(invoice, settings, link)) if pdf_builder else None
             name = invoice["client_name"] or "Customer"
