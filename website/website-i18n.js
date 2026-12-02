@@ -1,14 +1,14 @@
 (() => {
   const LANGS = [
     ['en', 'English'],
-    ['ka', 'ქართული'],
+    ['ja', '日本語'],
     ['ru', 'Русский'],
+    ['ka', 'ქართული'],
     ['fr', 'Français'],
     ['it', 'Italiano'],
     ['es', 'Español'],
     ['de', 'Deutsch'],
-    ['zh', '中文'],
-    ['ja', '日本語']
+    ['zh', '中文']
   ];
   const KEYS = ['home', 'book', 'fleet', 'pricing', 'enquire', 'heroTitle', 'heroBtn', 'bookTitle', 'pickup', 'destination', 'vehicleTitle'];
   const DICT = {

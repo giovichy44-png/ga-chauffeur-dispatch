@@ -27,8 +27,107 @@ const App = {
   knownBookingDetails: new Map(),
   pendingAlerts: [],
   urgentBookings: [],
-  alertTimer: null
+  alertTimer: null,
+  currentUser: { username: 'admin', display_name: 'Admin', role: 'admin' },
+  delayAlerts: [],
+  dismissedDelayAlerts: new Map(),
+  lastDelayRingAt: 0,
+  highlightedBookingId: null,
+  highlightedChauffeurId: null,
+  pendingLiveFocus: null
 };
+
+(function checkAdminRedirectNotice() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('admin_required') === '1') {
+      params.delete('admin_required');
+      const clean = params.toString();
+      window.history.replaceState({}, document.title, window.location.pathname + (clean ? '?' + clean : ''));
+      window.addEventListener('DOMContentLoaded', () => {
+        if (typeof showToast === 'function') showToast('Admin login is required to view Invoices and Reports.');
+      });
+    }
+  } catch (_) {}
+})();
+
+function isAdminUser() {
+  return !App.currentUser || App.currentUser.role === 'admin';
+}
+
+function applyAdminRoleVisibility() {
+  const admin = isAdminUser();
+  document.querySelectorAll('[data-admin-only="1"]').forEach(el => {
+    el.hidden = !admin;
+    el.style.display = admin ? '' : 'none';
+  });
+  const pill = document.getElementById('dispatch-user-pill');
+  if (pill && App.currentUser) {
+    pill.hidden = false;
+    const roleLabel = admin ? 'Admin' : 'Staff';
+    const name = App.currentUser.display_name || App.currentUser.username || roleLabel;
+    pill.textContent = `👤 ${name} (${roleLabel})`;
+  }
+}
+
+function dismissDelayAlert(bookingId) {
+  if (!bookingId) return;
+  App.dismissedDelayAlerts.set(String(bookingId), Date.now());
+  renderPickupDelayBanner(App.delayAlerts || []);
+}
+
+function renderPickupDelayBanner(alerts) {
+  const banner = document.getElementById('dispatch-delay-alert-banner');
+  const listEl = document.getElementById('dispatch-delay-alert-list');
+  if (!banner || !listEl) return;
+  const now = Date.now();
+  const visible = (alerts || []).filter(a => {
+    const key = String(a.journey_id || a.id);
+    const dismissedAt = App.dismissedDelayAlerts.get(key) || 0;
+    // Re-surface if dismissed more than 3 minutes ago and still delayed
+    return (now - dismissedAt) > 180000;
+  });
+  if (!visible.length) {
+    banner.hidden = true;
+    listEl.replaceChildren();
+    return;
+  }
+  banner.hidden = false;
+  listEl.innerHTML = visible.map(a => {
+    const first = String(a.name || '').trim().split(/\s+/)[0] || a.name || 'Chauffeur';
+    const tag = [a.call_sign, first].filter(Boolean).join(' ');
+    const delayTxt = `+${Math.round(Number(a.delay_minutes || 0))} min late`;
+    const distTxt = a.distance_to_pickup_mi != null ? `${a.distance_to_pickup_mi} mi away` : '';
+    const etaTxt = a.eta_minutes_to_pickup != null ? `ETA ${a.eta_minutes_to_pickup} min` : '';
+    const refTxt = a.journey_reference || '';
+    const custTxt = a.customer_name || '';
+    const meta = [refTxt, custTxt, distTxt, etaTxt, delayTxt].filter(Boolean).join(' · ');
+    return `<div class="delay-alert-item">
+      <div><strong style="color:#fde68a;">${escapeHtml(tag)}</strong> <span style="font-size:12px;color:#fff7e6;">— ${escapeHtml(meta)}</span></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-gold" style="padding:5px 10px;font-size:11.5px;" onclick="focusChauffeurOnLiveMap('${escapeHtml(a.id)}', '${escapeHtml(a.journey_id || '')}')">📍 Inspect on Live Map</button>
+        <button type="button" class="btn btn-secondary" style="padding:5px 9px;font-size:11.5px;border-color:rgba(255,255,255,.3);color:#fff;" onclick="dismissDelayAlert('${escapeHtml(a.journey_id || a.id)}')">Dismiss</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function checkPickupDelayAlerts(alerts) {
+  renderPickupDelayBanner(alerts);
+  const now = Date.now();
+  const active = (alerts || []).filter(a => {
+    const key = String(a.journey_id || a.id);
+    const dismissedAt = App.dismissedDelayAlerts.get(key) || 0;
+    return (now - dismissedAt) > 180000;
+  });
+  if (active.length && App.audioEnabled && (now - App.lastDelayRingAt) > 25000) {
+    App.lastDelayRingAt = now;
+    try {
+      if (typeof playOneHourUrgentSound === 'function') playOneHourUrgentSound();
+      else playNewBookingSound();
+    } catch (_) {}
+  }
+}
 
 // Persist login token across iPhone Home Screen launches so dispatch stays logged in
 (function syncPersistentAuthToken() {
@@ -398,6 +497,10 @@ async function loadData() {
       App.invoiceClients = data.invoice_clients || [];
       App.driverMessages = data.driver_messages || [];
       App.pendingAlerts = data.pending_alerts || [];
+      App.delayAlerts = data.delay_alerts || [];
+      if (data.current_user) App.currentUser = data.current_user;
+      applyAdminRoleVisibility();
+      checkPickupDelayAlerts(App.delayAlerts);
       enableDispatchPush(document.getElementById('dispatch-phone-push'), true);
       updateCustomerUnread(data.unread_customer_messages || 0);
     } else {
@@ -818,6 +921,10 @@ function toggleExpandBookingRow(bookingId, evt) {
     App.expandedBookingIds.delete(bookingId);
   } else {
     App.expandedBookingIds.add(bookingId);
+    const booking = App.bookings.find(row => row.id === bookingId);
+    if (booking && booking.chauffeur_id && ['EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'].includes(booking.status)) {
+      focusChauffeurOnLiveMap(booking.chauffeur_id, booking.id, { keepExpanded: true });
+    }
   }
   renderJobsList();
 }
@@ -961,8 +1068,15 @@ function renderCdsDispatchTable(filtered) {
       ? ` <span style="background:#f59e0b;color:#121715;padding:1px 5px;border-radius:3px;font-size:9.5px;font-weight:800;">⚠️ AMEND REQ</span>`
       : '';
 
+    const isLiveStatus = Boolean(b.chauffeur_id && ['EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'].includes(b.status));
+    const isHighlighted = App.highlightedBookingId === b.id;
+    const liveChipBtn = isLiveStatus
+      ? `<button type="button" class="live-map-chip-btn" onclick="event.stopPropagation(); focusChauffeurOnLiveMap('${escapeHtml(b.chauffeur_id)}', '${b.id}')" title="Highlight chauffeur on Live Map">📍 Live</button>`
+      : '';
+    const adminCanInvoice = isAdminUser();
+
     const mainRowHtml = `
-      <tr class="${rowClass}" onclick="toggleExpandBookingRow('${b.id}', event)" title="Click row to expand full booking details">
+      <tr class="${rowClass}${isHighlighted ? ' live-highlighted' : ''}" data-booking-id="${b.id}" onclick="toggleExpandBookingRow('${b.id}', event)" title="Click row to expand full booking details">
         <!-- 1. Expand & Ref (+ Mobile Inline Summary: Date/Time, Customer, Vehicle) -->
         <td>
           <button type="button" class="excel-first-col-inner dispatch-expand-button" aria-expanded="${isExpanded}" onclick="toggleExpandBookingRow('${b.id}')">
@@ -984,7 +1098,7 @@ function renderCdsDispatchTable(filtered) {
         <td><span class="excel-cell-truncate">${escapeHtml(shortPu)} &rarr; ${escapeHtml(shortDo)}</span>${flightTag}</td>
         <td>${escapeHtml(vehicleLabel)}</td>
         <td>${escapeHtml(b.chauffeur_id ? ([b.chauffeur_call_sign, b.chauffeur_name].filter(Boolean).join(' · ') || 'Allocated') : 'Unallocated')}</td>
-        <td class="dispatch-status-cell"><span class="dispatch-status-dot" data-status="${escapeHtml(statusColour)}" role="img" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}"></span> ${escapeHtml(statusLabel)}</td>
+        <td class="dispatch-status-cell"><span class="dispatch-status-dot" data-status="${escapeHtml(statusColour)}" role="img" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}"></span> ${escapeHtml(statusLabel)}${liveChipBtn}</td>
         <td class="dispatch-action-cell">
           <select class="dispatch-job-action" aria-label="Actions for ${escapeHtml(b.confirmation_code)}" onchange="runDispatchJobAction('${b.id}', this)">
             <option value="">Actions</option>
@@ -994,8 +1108,8 @@ function renderCdsDispatchTable(filtered) {
             <option value="duplicate">Duplicate booking</option>
             <option value="delete">Delete test booking</option>`}
             <option value="email">Resend confirmation email</option>
-            ${b.invoice_id ? '<option value="editInvoice">Edit invoice</option>' : ''}
-            <option value="invoice">Request tax invoice</option>
+            ${adminCanInvoice && b.invoice_id ? '<option value="editInvoice">Edit invoice</option>' : ''}
+            ${adminCanInvoice ? '<option value="invoice">Request tax invoice</option>' : ''}
             <option value="voucher">View voucher</option>
             <option value="customerChat">Customer messages</option>
             <option value="allocationReminder">Use ${b.allocation_notice_hours === 6 ? 2 : 6}-hour allocation reminder</option>
@@ -3515,23 +3629,130 @@ function drawTrackingVehicle(ctx, tier) {
   ctx.fillRect(tail - 7, length - 6, 7, 3);
 }
 
-function liveVehicleIcon(maps, tier, heading) {
+function chauffeurShortTag(chauffeur) {
+  const firstName = String(chauffeur?.name || '').trim().split(/\s+/)[0] || '';
+  const sign = String(chauffeur?.call_sign || '').trim().toUpperCase();
+  const label = [sign, firstName].filter(Boolean).join(' ').trim();
+  return label.length > 18 ? label.slice(0, 17) + '…' : label;
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function liveVehicleIcon(maps, tier, heading, chauffeur, highlighted = false) {
+  const tag = chauffeurShortTag(chauffeur);
+  const delayed = Number(chauffeur?.delay_minutes || 0) > 1.0;
   const canvas = document.createElement('canvas');
-  canvas.width = canvas.height = 112;
+  canvas.width = 240;
+  canvas.height = 148;
   const ctx = canvas.getContext('2d');
-  ctx.translate(56, 56);
+  const cx = 120;
+  const cy = 92;
+
+  // Soft gold / amber highlight halo beneath the vehicle when selected or delayed
+  if (highlighted || delayed) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 46, 0, Math.PI * 2);
+    ctx.fillStyle = delayed ? 'rgba(245, 158, 11, 0.28)' : 'rgba(201, 184, 148, 0.34)';
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = delayed ? '#f59e0b' : '#e6c88a';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Draw top-down vehicle + heading indicator
+  ctx.save();
+  ctx.translate(cx, cy);
   if (heading != null) {
     ctx.rotate(heading * Math.PI / 180);
     ctx.beginPath();
-    ctx.moveTo(0, -55);
-    ctx.lineTo(5, -47);
-    ctx.lineTo(-5, -47);
+    ctx.moveTo(0, -52);
+    ctx.lineTo(6, -42);
+    ctx.lineTo(-6, -42);
     ctx.closePath();
-    ctx.fillStyle = '#1672ff';
+    ctx.fillStyle = highlighted ? '#e6c88a' : '#c9b894';
     ctx.fill();
   }
   drawTrackingVehicle(ctx, tier);
-  return {url:canvas.toDataURL(), scaledSize:new maps.Size(43,43), anchor:new maps.Point(21.5,21.5)};
+  ctx.restore();
+
+  // Compact luxury dark-green & gold pill badge above vehicle: e.g. "GA1 George"
+  if (tag) {
+    ctx.save();
+    ctx.font = '700 20px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+    const textW = ctx.measureText(tag).width;
+    const pillW = Math.min(228, Math.max(76, textW + 26));
+    const pillH = 34;
+    const px = cx - pillW / 2;
+    const py = 6;
+
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 8;
+    ctx.shadowOffsetY = 2;
+    drawRoundedRect(ctx, px, py, pillW, pillH, 17);
+    ctx.fillStyle = delayed ? '#7c2d12' : (highlighted ? '#e6c88a' : '#17211c');
+    ctx.fill();
+
+    ctx.shadowColor = 'transparent';
+    ctx.lineWidth = highlighted || delayed ? 3 : 2.2;
+    ctx.strokeStyle = delayed ? '#fbbf24' : (highlighted ? '#ffffff' : '#c9b894');
+    ctx.stroke();
+
+    // Small gold diamond accent + call sign & name
+    ctx.fillStyle = delayed ? '#fef3c7' : (highlighted ? '#141e19' : '#e8d6ad');
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(tag, cx, py + pillH / 2 + 1);
+    ctx.restore();
+  }
+
+  return {
+    url: canvas.toDataURL(),
+    scaledSize: new maps.Size(120, 74),
+    anchor: new maps.Point(60, 46)
+  };
+}
+
+let liveTrackingController = null;
+
+function highlightLiveJob(bookingId, scrollToRow = true) {
+  App.highlightedBookingId = bookingId || null;
+  if (bookingId) {
+    App.expandedBookingIds.add(bookingId);
+  }
+  renderJobsList();
+  if (bookingId && scrollToRow) {
+    requestAnimationFrame(() => {
+      const row = document.querySelector(`tr[data-booking-id="${CSS.escape(String(bookingId))}"]`);
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  }
+}
+
+function focusChauffeurOnLiveMap(chauffeurId, bookingId = null, opts = {}) {
+  App.highlightedChauffeurId = chauffeurId || null;
+  if (bookingId) App.highlightedBookingId = bookingId;
+  App.pendingLiveFocus = { chauffeurId, bookingId };
+  if (liveTrackingController && typeof liveTrackingController.focusById === 'function') {
+    liveTrackingController.focusById(chauffeurId, bookingId);
+    const panel = document.getElementById('dispatch-live-tracking');
+    if (panel && !opts.keepExpanded) panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } else {
+    openLiveTracking();
+  }
 }
 
 function trackingBearing(from, to) {
@@ -3567,6 +3788,7 @@ function closeLiveTracking(returnFocus = true) {
   if (!trackingSession) return;
   trackingSession.abort();
   trackingSession = null;
+  liveTrackingController = null;
   document.getElementById('dispatch-live-tracking').hidden = true;
   const toggle = document.getElementById('live-tracking-toggle');
   toggle.setAttribute('aria-expanded', 'false');
@@ -3642,11 +3864,54 @@ async function openLiveTracking() {
     routes.delete(id);
   }
 
-  function focusVehicle(chauffeur) {
-    if (!map || chauffeur?.updated_at == null) return;
-    map.panTo({lat:chauffeur.latitude, lng:chauffeur.longitude});
-    map.setZoom(15);
+  function refreshMarkerIcons() {
+    if (!maps) return;
+    for (const [id, entry] of markers) {
+      const ch = latest.find(row => row.id === id) || entry.chauffeur;
+      const isHi = String(App.highlightedChauffeurId || '') === String(id);
+      const isDelayed = Number(ch?.delay_minutes || 0) > 1.0;
+      entry.marker.setIcon(liveVehicleIcon(maps, entry.tier, entry.heading, ch, isHi));
+      entry.marker.setZIndex(isHi ? 50 : (isDelayed ? 30 : 10));
+      entry.highlighted = isHi;
+      entry.delayed = isDelayed;
+    }
   }
+
+  function focusVehicle(chauffeur, { syncJob = true } = {}) {
+    if (!chauffeur) return;
+    App.highlightedChauffeurId = chauffeur.id;
+    refreshMarkerIcons();
+    if (map && chauffeur.updated_at != null) {
+      map.panTo({lat:chauffeur.latitude, lng:chauffeur.longitude});
+      map.setZoom(15);
+    }
+    const tag = chauffeurShortTag(chauffeur) || chauffeur.name || 'Chauffeur';
+    const infoBits = [
+      tag,
+      chauffeur.journey_reference,
+      chauffeur.customer_name,
+      chauffeur.distance_to_pickup_mi != null ? `${chauffeur.distance_to_pickup_mi} mi to pickup` : '',
+      chauffeur.eta_minutes_to_pickup != null ? `ETA ${chauffeur.eta_minutes_to_pickup} min` : '',
+      Number(chauffeur.delay_minutes || 0) > 1.0 ? `⚠️ Delayed +${Math.round(chauffeur.delay_minutes)} min` : ''
+    ].filter(Boolean);
+    if (infoBits.length) routeStatus.textContent = infoBits.join(' · ');
+    if (syncJob && chauffeur.journey_id) {
+      highlightLiveJob(chauffeur.journey_id, true);
+    }
+  }
+
+  liveTrackingController = {
+    focusById(chauffeurId, bookingId) {
+      const target = latest.find(row =>
+        (chauffeurId && String(row.id) === String(chauffeurId)) ||
+        (bookingId && String(row.journey_id) === String(bookingId))
+      );
+      if (target) {
+        App.pendingLiveFocus = null;
+        focusVehicle(target, { syncJob: false });
+      }
+    }
+  };
 
   function refreshRoutes(chauffeurs) {
     const followsGPS = row => ['EN_ROUTE','ON_BOARD','NEXT_STOP'].includes(row.job_status);
@@ -3750,21 +4015,47 @@ async function openLiveTracking() {
           const tier = allocationVehicleClass(chauffeur.vehicle_class);
           const existing = markers.get(chauffeur.id);
           let heading = chauffeur.heading ?? existing?.heading;
+          const isHighlighted = String(App.highlightedChauffeurId || '') === String(chauffeur.id);
+          const isDelayed = Number(chauffeur.delay_minutes || 0) > 1.0;
           if (existing) {
             const movement = trackingBearing(existing.point, point);
             if (chauffeur.heading == null && movement.metres >= Math.max(12, chauffeur.accuracy || 0)) heading = movement.degrees;
             moveTrackingMarker(existing, point);
-            if (heading !== existing.heading || tier !== existing.tier) existing.marker.setIcon(liveVehicleIcon(maps,tier,heading));
+            if (heading !== existing.heading || tier !== existing.tier || existing.highlighted !== isHighlighted || existing.delayed !== isDelayed) {
+              existing.marker.setIcon(liveVehicleIcon(maps, tier, heading, chauffeur, isHighlighted));
+              existing.marker.setZIndex(isHighlighted ? 50 : (isDelayed ? 30 : 10));
+            }
             if (movement.metres >= Math.max(12, chauffeur.accuracy || 0)) existing.point = point;
             existing.heading = heading;
             existing.tier = tier;
+            existing.chauffeur = chauffeur;
+            existing.highlighted = isHighlighted;
+            existing.delayed = isDelayed;
           } else {
-            const marker = new maps.Marker({map, position:point, icon:liveVehicleIcon(maps,tier,heading), title:[chauffeur.call_sign, chauffeur.name].filter(Boolean).join(' · '), zIndex:10});
-            marker.addListener('click', () => focusVehicle(latest.find(row => row.id === chauffeur.id)));
-            markers.set(chauffeur.id, {marker, point, target:point, heading, tier});
+            const marker = new maps.Marker({
+              map,
+              position: point,
+              icon: liveVehicleIcon(maps, tier, heading, chauffeur, isHighlighted),
+              title: [chauffeur.call_sign, chauffeur.name, chauffeur.customer_name].filter(Boolean).join(' · '),
+              zIndex: isHighlighted ? 50 : (isDelayed ? 30 : 10)
+            });
+            marker.addListener('click', () => focusVehicle(latest.find(row => row.id === chauffeur.id), { syncJob: true }));
+            markers.set(chauffeur.id, {marker, point, target:point, heading, tier, chauffeur, highlighted:isHighlighted, delayed:isDelayed});
           }
-          markers.get(chauffeur.id).marker.setOpacity(chauffeur.location_live ? 1 : .5);
+          markers.get(chauffeur.id).marker.setOpacity(chauffeur.location_live ? 1 : .55);
           lookupStreet(chauffeur, point);
+        }
+        if (App.pendingLiveFocus && liveTrackingController) {
+          const pending = App.pendingLiveFocus;
+          const found = latest.find(row =>
+            (pending.chauffeurId && String(row.id) === String(pending.chauffeurId)) ||
+            (pending.bookingId && String(row.journey_id) === String(pending.bookingId))
+          );
+          if (found) {
+            App.pendingLiveFocus = null;
+            framed = true;
+            focusVehicle(found, { syncJob: false });
+          }
         }
         if (!framed && !bounds.isEmpty()) {
           framed = true;
@@ -3776,7 +4067,11 @@ async function openLiveTracking() {
         overview.hidden = ids.size === 0 && ![...routes.values()].some(route => route.path?.length);
         if (!dispatchMapsDenied) {
           const liveCount = latest.filter(row => row.location_live).length;
-          status.textContent = liveCount + ' live' + (latest.length > liveCount ? ' · ' + (latest.length - liveCount) + ' awaiting GPS updates' : '');
+          const delayedNow = latest.filter(row => Number(row.delay_minutes || 0) > 1.0);
+          status.textContent = liveCount + ' live' +
+            (latest.length > liveCount ? ' · ' + (latest.length - liveCount) + ' awaiting GPS updates' : '') +
+            (delayedNow.length ? ' · ⚠️ ' + delayedNow.length + ' pickup delay alert' : '');
+          checkPickupDelayAlerts(delayedNow);
           refreshRoutes(latest);
         }
       }
@@ -3790,13 +4085,26 @@ async function openLiveTracking() {
         button.dataset.chauffeur = chauffeur.id;
         const tier = ({mercedes_v_class:'V-Class',mercedes_s_class:'S-Class',range_rover_autobiography:'Range Rover'})[allocationVehicleClass(chauffeur.vehicle_class)] || 'Vehicle';
         const job = {ASSIGNED:'Allocated', ACCEPTED:'Accepted', EN_ROUTE:'En route', ARRIVED:'At pickup', ON_BOARD:'Passenger on board', NEXT_STOP:'Passenger on board', DROPPED_OFF:'Dropped off'};
-        button.textContent = [chauffeur.call_sign, chauffeur.name, tier, job[chauffeur.job_status] || 'No active job'].filter(Boolean).join(' · ');
-        button.onclick = () => focusVehicle(chauffeur);
-        if (routes.get(chauffeur.id)?.color) button.style.borderColor = routes.get(chauffeur.id).color;
+        const isSel = String(App.highlightedChauffeurId || '') === String(chauffeur.id);
+        const isDel = Number(chauffeur.delay_minutes || 0) > 1.0;
+        button.textContent = [chauffeur.call_sign, chauffeur.name, tier, job[chauffeur.job_status] || 'No active job', isDel ? `⚠️ +${Math.round(chauffeur.delay_minutes)}m late` : ''].filter(Boolean).join(' · ');
+        button.onclick = () => focusVehicle(chauffeur, { syncJob: true });
+        if (isSel) {
+          button.style.background = '#c9b894';
+          button.style.color = '#121715';
+          button.style.borderColor = '#e6c88a';
+        } else if (isDel) {
+          button.style.borderColor = '#f59e0b';
+          button.style.color = '#fde68a';
+        } else if (routes.get(chauffeur.id)?.color) {
+          button.style.borderColor = routes.get(chauffeur.id).color;
+        }
         const heading = markers.get(chauffeur.id)?.heading;
         const direction = heading == null ? '' : ['N','NE','E','SE','S','SW','W','NW'][Math.round(heading / 45) % 8];
         row.append(button, ' ' + [
-          chauffeur.journey_reference, streets.get(chauffeur.id)?.road, direction && 'Heading ' + direction,
+          chauffeur.journey_reference, chauffeur.customer_name,
+          chauffeur.distance_to_pickup_mi != null && chauffeur.job_status === 'EN_ROUTE' ? `${chauffeur.distance_to_pickup_mi} mi · ETA ${chauffeur.eta_minutes_to_pickup}m` : '',
+          streets.get(chauffeur.id)?.road, direction && 'Heading ' + direction,
           chauffeur.updated_at == null ? 'Waiting for driver GPS' : (chauffeur.location_live ? 'Updated ' : 'Last seen ') + new Date(chauffeur.updated_at * 1000).toLocaleTimeString('en-GB')
         ].filter(Boolean).join(' · '));
         return row;
