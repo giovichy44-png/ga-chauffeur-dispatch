@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" sizes="180x180" href="/invoices-icon-180.png?v=classic-ga">
 <link rel="icon" type="image/png" href="/invoices-icon-192.png?v=classic-ga">
 <link rel="stylesheet" href="/invoices.css?v=5">
-<script defer src="/invoices.js?v=10"></script>
+<script defer src="/invoices.js?v=11"></script>
 </head>
 <body>
 <header>
@@ -67,10 +67,18 @@
   <section id="settings" hidden>
     <form id="payment-settings" class="card">
       <h2>Payment details</h2>
+      <h3>Payment option 1 (Default)</h3>
       <div class="fields"><label>Account name<input name="account_name"></label><label>Sort code<input name="sort_code"></label>
       <label>Account number<input name="account_number"></label><label>BIC<input name="bic"></label>
       <label>IBAN<input name="iban"></label><label>VAT registration<input name="vat_number"></label></div>
-      <label>Optional SumUp or Stripe URL<input name="card_link" type="url" placeholder="Use Dispatch Stripe Checkout if left blank"></label>
+      <label>Optional SumUp or Stripe URL (Option 1)<input name="card_link" type="url" placeholder="Use Dispatch Stripe Checkout if left blank"></label>
+      <hr style="border:0;border-top:1px solid #d7ddd5;margin:18px 0;">
+      <h3>Payment option 2 (Alternative account)</h3>
+      <div class="fields"><label>Option 2 label<input name="secondary_label" placeholder="e.g. Second Bank Account / EUR / Personal"></label>
+      <label>Account name<input name="secondary_account_name"></label><label>Sort code<input name="secondary_sort_code"></label>
+      <label>Account number<input name="secondary_account_number"></label><label>BIC<input name="secondary_bic"></label>
+      <label>IBAN<input name="secondary_iban"></label></div>
+      <label>Optional SumUp or Stripe URL (Option 2)<input name="secondary_card_link" type="url" placeholder="Use Dispatch Stripe Checkout if left blank"></label>
       <label>Import payment details<input type="file" id="payment-details-file" accept="application/json,.json"></label>
       <div class="actions"><button type="submit">Save payment details</button></div>
     </form>
@@ -103,7 +111,11 @@
       <label>Payment terms<select name="terms_days" required>
         <option value="0">Same day</option><option value="1">1 day</option><option value="7">7 days</option>
         <option value="30">30 days</option><option value="custom" hidden>Existing terms</option>
-      </select><small id="invoice-due-label"></small></label><input name="due" type="hidden"></div>
+      </select><small id="invoice-due-label"></small></label><input name="due" type="hidden">
+      <label>Payment option<select name="payment_profile">
+        <option value="primary">Option 1 (Default bank details)</option>
+        <option value="secondary">Option 2 (Alternative bank details)</option>
+      </select></label></div>
       <h3>Charges</h3>
       <div id="lines"></div>
       <div class="actions"><button id="add-line" type="button" class="secondary">Add line item</button>

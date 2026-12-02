@@ -392,8 +392,8 @@ class DispatchBookingChanges(unittest.TestCase):
             self.assertFalse(server.is_corporate_account_email("sabri@jariholdings.co.uk"))
 
     def test_direct_point_to_point_airport_and_hourly_pricing(self):
-        # 1. Dylan's route: 1 Grosvenor Square W1K 4BN -> Four Seasons Hotel Hampshire (~48.8 mi)
-        # Direct point-to-point: min_fare + (one_way_miles * £3/mi), 0 included miles
+        # 1. Dylan's route: 1 Grosvenor Square W1K 4BN -> Four Seasons Hotel Hampshire (~48.8 mi, 85 min each way)
+        # Option A: round-trip driving hours rounded up (3 hrs) x hourly rate + excess one-way miles (18.8 mi x £3)
         p2p_s = server.calculate_fare(
             "mercedes_s_class",
             service_type="Point-to-point transfer",
@@ -401,13 +401,16 @@ class DispatchBookingChanges(unittest.TestCase):
             dropoff="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
             hours=0,
             distance_mi=48.8,
+            duration_min=85.0,
+            base_to_base_minutes=173.0,
         )
+        self.assertEqual(p2p_s["billable_hours"], 3.0)
+        self.assertEqual(p2p_s["included_miles"], 30.0)
+        self.assertEqual(p2p_s["excess_miles"], 18.8)
         self.assertEqual(p2p_s["base_fare"], 311.40)
         self.assertEqual(p2p_s["congestion_charge"], 18.0)
         self.assertEqual(p2p_s["vat_amount"], 62.28)
         self.assertEqual(p2p_s["total_fare"], 391.68)
-        self.assertEqual(p2p_s["included_miles"], 0.0)
-        self.assertEqual(p2p_s["billable_hours"], 0.0)
 
         p2p_v = server.calculate_fare(
             "mercedes_v_class",
@@ -416,9 +419,11 @@ class DispatchBookingChanges(unittest.TestCase):
             dropoff="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
             hours=0,
             distance_mi=48.8,
+            duration_min=85.0,
+            base_to_base_minutes=173.0,
         )
-        self.assertEqual(p2p_v["base_fare"], 321.40)
-        self.assertEqual(p2p_v["total_fare"], 403.68)
+        self.assertEqual(p2p_v["base_fare"], 341.40)
+        self.assertEqual(p2p_v["total_fare"], 427.68)
 
         p2p_rr = server.calculate_fare(
             "range_rover_autobiography",
@@ -427,9 +432,11 @@ class DispatchBookingChanges(unittest.TestCase):
             dropoff="Four Seasons Hotel Hampshire, Dogmersfield Park, RG27 8TD",
             hours=0,
             distance_mi=48.8,
+            duration_min=85.0,
+            base_to_base_minutes=173.0,
         )
-        self.assertEqual(p2p_rr["base_fare"], 371.40)
-        self.assertEqual(p2p_rr["total_fare"], 463.68)
+        self.assertEqual(p2p_rr["base_fare"], 401.40)
+        self.assertEqual(p2p_rr["total_fare"], 499.68)
 
         # Return journey (same route reversed) gives identical price!
         p2p_return = server.calculate_fare(
@@ -439,10 +446,78 @@ class DispatchBookingChanges(unittest.TestCase):
             dropoff="1 Grosvenor Sq, London W1K 4BN, UK",
             hours=0,
             distance_mi=48.8,
+            duration_min=85.0,
+            base_to_base_minutes=173.0,
         )
         self.assertEqual(p2p_return["total_fare"], p2p_s["total_fare"])
 
-        # 2. Airport fixed tariffs stay intact (Heathrow £165, Gatwick £305)
+        # 2. Regional UK Airport: W12 9SP -> Birmingham Airport (110 mi, 3h each way = 6 hrs, NOT Heathrow £165!)
+        bhx_s = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Airport departure",
+            pickup="London W12 9SP, UK",
+            dropoff="Birmingham Airport (BHX), Solihull B26 3QJ, UK",
+            hours=0,
+            distance_mi=110.0,
+            duration_min=175.0,
+            base_to_base_minutes=360.0,
+        )
+        self.assertEqual(bhx_s["billable_hours"], 6.0)
+        self.assertEqual(bhx_s["included_miles"], 60.0)
+        self.assertEqual(bhx_s["excess_miles"], 50.0)
+        self.assertEqual(bhx_s["base_fare"], 660.0)
+        self.assertEqual(bhx_s["dropoff_fee"], 15.0)
+        self.assertEqual(bhx_s["total_fare"], 810.0)
+
+        # Regional airport with Terminal 2 (Manchester Airport Terminal 2) must NOT trigger Heathrow flat rate!
+        man_s = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Airport departure",
+            pickup="Mayfair, London W1K 4BN",
+            dropoff="Manchester Airport Terminal 2, Manchester M90 1QX, UK",
+            hours=0,
+            distance_mi=200.0,
+            duration_min=240.0,
+            base_to_base_minutes=480.0,
+        )
+        self.assertEqual(man_s["billable_hours"], 8.0)
+        self.assertEqual(man_s["base_fare"], 1040.0)
+
+        # Out-of-London -> Heathrow (Brighton -> Heathrow: ~63 mi one-way, ~150 min base-to-base = 3 hrs)
+        btn_lhr = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Airport departure",
+            pickup="Brighton, East Sussex BN1 1AA, UK",
+            dropoff="Heathrow Terminal 5, Hounslow TW6 2GA, UK",
+            hours=0,
+            distance_mi=63.0,
+            duration_min=75.0,
+            base_to_base_miles=130.0,
+            base_to_base_minutes=150.0,
+        )
+        self.assertEqual(btn_lhr["billable_hours"], 3.0)
+        self.assertEqual(btn_lhr["included_miles"], 30.0)
+        self.assertEqual(btn_lhr["excess_miles"], 33.0)
+        self.assertEqual(btn_lhr["base_fare"], 354.0)  # 3*85 (255) + 33*3 (99)
+        self.assertEqual(btn_lhr["dropoff_fee"], 15.0)
+        self.assertEqual(btn_lhr["total_fare"], 442.80)
+
+        # Short Central London hop (5 mi, 25 min, CC): 2 hrs min = £170 net + £34 VAT + £18 CC = £222
+        short_s = server.calculate_fare(
+            "mercedes_s_class",
+            service_type="Point-to-point transfer",
+            pickup="Mayfair, London W1K 4BN",
+            dropoff="Bank, City of London EC2R 8AH",
+            hours=0,
+            distance_mi=5.0,
+            duration_min=25.0,
+            base_to_base_minutes=55.0,
+        )
+        self.assertEqual(short_s["billable_hours"], 2.0)
+        self.assertEqual(short_s["base_fare"], 170.0)
+        self.assertEqual(short_s["total_fare"], 222.0)
+
+        # 3. London Airport fixed tariffs stay intact (Heathrow £165, Gatwick £305)
         lhr = server.calculate_fare(
             "mercedes_s_class",
             service_type="Airport arrival",
@@ -512,3 +587,65 @@ class DispatchBookingChanges(unittest.TestCase):
         )
         self.assertEqual(h12["base_fare"], 960.0)
         self.assertEqual(h12["included_miles"], 100.0)
+
+    def test_second_payment_profile_in_invoices_and_pdf(self):
+        import invoice_pdf
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "dispatch.db"
+            with patch.object(db, "DB_FILE", str(db_path)):
+                db.init_db()
+                with db.get_connection() as conn:
+                    dispatch_invoices.save_preferences(conn, {
+                        "account_name": "GA Primary Ltd",
+                        "sort_code": "11-22-33",
+                        "account_number": "12345678",
+                        "secondary_label": "Alternative Account",
+                        "secondary_account_name": "GA Secondary Account",
+                        "secondary_sort_code": "44-55-66",
+                        "secondary_account_number": "87654321",
+                    })
+                    cid = dispatch_invoices.save_client(conn, {"name": "Test Client", "email": "client@example.invalid"})
+                    inv1_id = dispatch_invoices.manual_invoice(conn, {
+                        "client_id": cid, "issued": "2026-12-02", "terms_days": "7",
+                        "payment_profile": "primary",
+                        "items": [{"description": "Transfer 1", "quantity": "1", "unit_price": "200.00"}],
+                        "vat_percent": "20",
+                    })
+                    inv2_id = dispatch_invoices.manual_invoice(conn, {
+                        "client_id": cid, "issued": "2026-12-02", "terms_days": "7",
+                        "payment_profile": "secondary",
+                        "items": [{"description": "Transfer 2", "quantity": "1", "unit_price": "200.00"}],
+                        "vat_percent": "20",
+                    })
+                    settings = dispatch_invoices.preferences(conn)
+                    inv1 = dispatch_invoices.annotate(conn, conn.execute("SELECT * FROM invoices WHERE id=?", (inv1_id,)).fetchone())
+                    inv2 = dispatch_invoices.annotate(conn, conn.execute("SELECT * FROM invoices WHERE id=?", (inv2_id,)).fetchone())
+                    html1 = dispatch_invoices.markup(inv1, payment_details=settings)
+                    html2 = dispatch_invoices.markup(inv2, payment_details=settings)
+                    self.assertIn("GA Primary Ltd", html1)
+                    self.assertIn("11-22-33", html1)
+                    self.assertNotIn("GA Secondary Account", html1)
+                    self.assertIn("GA Secondary Account", html2)
+                    self.assertIn("44-55-66", html2)
+                    self.assertNotIn("GA Primary Ltd", html2)
+                    # PDF builds cleanly for both profiles
+                    self.assertTrue(invoice_pdf.build(inv1, settings).startswith(b"%PDF"))
+                    self.assertTrue(invoice_pdf.build(inv2, settings).startswith(b"%PDF"))
+
+    def test_chauffeur_reassignment_email_includes_apology_message(self):
+        chauffeur = {"name": "George A", "phone": "+44 7886 622082", "vehicle_model": "Mercedes-Benz S-Class", "license_plate": "HN76GYG"}
+        html_initial = server.build_luxury_email_html(
+            "GA-TEST01", "Alex Client", "Mayfair", "Heathrow T5", "2026-12-05 10:00",
+            "mercedes_s_class", net_fare=165, vat_amt=33, total_fare=198, chauffeur=chauffeur, chauffeur_changed=False
+        )
+        html_changed = server.build_luxury_email_html(
+            "GA-TEST01", "Alex Client", "Mayfair", "Heathrow T5", "2026-12-05 10:00",
+            "mercedes_s_class", net_fare=165, vat_amt=33, total_fare=198, chauffeur=chauffeur, chauffeur_changed=True
+        )
+        text_changed = server.build_luxury_email_text(
+            "GA-TEST01", "Alex Client", "Mayfair", "Heathrow T5", "2026-12-05 10:00",
+            "mercedes_s_class", 165, 33, 198, chauffeur=chauffeur, chauffeur_changed=True
+        )
+        self.assertNotIn("Apologies, we had to change the chauffeur", html_initial)
+        self.assertIn("Apologies, we had to change the chauffeur for this journey. Your new chauffeur details are below.", html_changed)
+        self.assertIn("Apologies, we had to change the chauffeur for this journey. Your new chauffeur details are below.", text_changed)

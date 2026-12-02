@@ -716,7 +716,9 @@ function renderJobsList() {
           <div class="action-btn-group">
             <button class="btn btn-secondary" onclick="sendBookingConfirmationEmail('${b.id}')">✉️ Resend Confirmation</button>
             <button class="btn btn-secondary" onclick="viewVoucher('${b.id}')">Voucher</button>
-            ${b.invoice_id ? `<button class="btn btn-secondary" onclick="openBookingInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;">Edit Invoice</button>` : ''}
+            ${b.invoice_id
+              ? `<button class="btn btn-secondary" onclick="openBookingInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;">🧾 Edit Invoice</button>`
+              : `<button class="btn btn-secondary" onclick="createOrOpenBookingInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;">🧾 Create Invoice</button>`}
             <button class="btn btn-secondary" onclick="requestTaxInvoice('${b.id}')" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;" >Request tax invoice</button>
             ${b.payment_status === 'PRE_AUTHORIZED' ? `<button class="btn btn-secondary" onclick="captureBookingPayment('${b.id}', ${b.total_fare})" style="border-color: #4ade80; color: #4ade80; font-weight: 600;" title="Capture pre-authorised hold">💳 Capture £${parseFloat(b.total_fare).toFixed(2)}</button>` : ''}
             ${actionBtnHtml}
@@ -1022,7 +1024,9 @@ function renderCdsDispatchTable(filtered) {
                 <button type="button" class="excel-act-btn" onclick="sendBookingConfirmationEmail('${b.id}')">✉️ Resend Confirmation</button>
                 <button type="button" class="excel-act-btn" onclick="viewVoucher('${b.id}')">Voucher</button>
                 <button type="button" class="excel-act-btn" onclick="openBookingLog('${b.id}')">Booking log</button>
-                ${b.invoice_id ? `<button type="button" class="excel-act-btn gold" onclick="openBookingInvoice('${b.id}')">🧾 Edit Invoice</button>` : ''}
+                ${b.invoice_id
+                  ? `<button type="button" class="excel-act-btn gold" onclick="openBookingInvoice('${b.id}')">🧾 Edit Invoice</button>`
+                  : `<button type="button" class="excel-act-btn gold" onclick="createOrOpenBookingInvoice('${b.id}')">🧾 Create Invoice</button>`}
                 <button type="button" class="excel-act-btn" onclick="requestTaxInvoice('${b.id}')">Request tax invoice</button>
                 ${b.payment_status === 'PRE_AUTHORIZED' ? `<button type="button" class="excel-act-btn" style="border-color:#4ade80;color:#4ade80;" onclick="captureBookingPayment('${b.id}', ${b.total_fare || b.fare_amount})">💳 Capture £${fareVal}</button>` : ''}
               </div>
@@ -2248,10 +2252,15 @@ function initForm() {
     });
   }
 
+  const hourlyToggle = document.getElementById('f-hourly-toggle');
+
   // Automatic Service Type Detector
   function autoDetectServiceType() {
     if (!serviceSelect) return;
-    if (serviceSelect.value === 'Hourly chauffeur service') return; // User manually selected hourly
+    if (hourlyToggle && hourlyToggle.checked) {
+      serviceSelect.value = 'Hourly chauffeur service';
+      return;
+    }
 
     const p = (pInput ? pInput.value : '').toLowerCase();
     const d = (dInput ? dInput.value : '').toLowerCase();
@@ -2270,7 +2279,7 @@ function initForm() {
         serviceBadge.textContent = 'AIRPORT';
         serviceBadge.style.color = 'var(--status-blue)';
       }
-    } else if (p && d) {
+    } else {
       serviceSelect.value = 'Point-to-point transfer';
       if (serviceBadge) {
         serviceBadge.textContent = 'POINT-TO-POINT';
@@ -2279,20 +2288,33 @@ function initForm() {
     }
   }
 
+  function applyHourlyToggleState() {
+    const isHourly = Boolean(hourlyToggle && hourlyToggle.checked);
+    if (isHourly) {
+      if (serviceSelect) serviceSelect.value = 'Hourly chauffeur service';
+    } else {
+      autoDetectServiceType();
+    }
+    if (wrapHours) wrapHours.style.display = isHourly ? 'block' : 'none';
+    const lblDrop = document.getElementById('lbl-dropoff');
+    if (lblDrop) {
+      lblDrop.textContent = isHourly ? 'Destination (optional / As directed)' : 'Destination *';
+    }
+    if (dInput) {
+      dInput.required = !isHourly;
+      if (isHourly && !dInput.value) dInput.value = 'As directed';
+      else if (!isHourly && dInput.value === 'As directed') dInput.value = '';
+    }
+    updatePricePreview();
+  }
+
+  if (hourlyToggle) {
+    hourlyToggle.addEventListener('change', applyHourlyToggleState);
+  }
   if (serviceSelect) {
     serviceSelect.addEventListener('change', () => {
-      const isHourly = serviceSelect.value === 'Hourly chauffeur service';
-      if (wrapHours) wrapHours.style.display = isHourly ? 'block' : 'none';
-      const lblDrop = document.getElementById('lbl-dropoff');
-      if (lblDrop) {
-        lblDrop.textContent = isHourly ? 'Final destination (or As directed)' : 'Destination / Drop-off Location *';
-      }
-      if (isHourly && dInput && !dInput.value) {
-        dInput.value = 'As directed';
-      } else if (!isHourly && dInput && dInput.value === 'As directed') {
-        dInput.value = '';
-      }
-      updatePricePreview();
+      if (hourlyToggle) hourlyToggle.checked = serviceSelect.value === 'Hourly chauffeur service';
+      applyHourlyToggleState();
     });
   }
 
@@ -2330,15 +2352,14 @@ function initForm() {
   let previewRequest = 0;
   let previewTimer;
   function journeySpec() {
+    autoDetectServiceType();
     const pickup = pInput.value.trim();
-    const dropoff = dInput.value.trim();
-    const service = serviceSelect.value;
-    const hourly = service === 'Hourly chauffeur service';
-    const showDuration = Boolean(hourly && pickup);
-    wrapHours.style.display = showDuration ? 'block' : 'none';
-    if (hoursSelect.options[0]) hoursSelect.options[0].disabled = true;
-    if (hourly && (hoursSelect.value === '2' || !hoursSelect.value)) hoursSelect.value = '4';
-    const duration = showDuration ? hoursSelect.value : '0';
+    const hourly = Boolean(hourlyToggle && hourlyToggle.checked) || serviceSelect.value === 'Hourly chauffeur service';
+    const dropoff = dInput.value.trim() || (hourly ? 'As directed' : '');
+    const service = hourly ? 'Hourly chauffeur service' : serviceSelect.value;
+    wrapHours.style.display = hourly ? 'block' : 'none';
+    if (hourly && (!hoursSelect.value || hoursSelect.value === '2')) hoursSelect.value = '4';
+    const duration = hourly ? (hoursSelect.value || '4') : '0';
     return {pickup, dropoff, vehicle: vSelect.value,
       service: duration === 'open' ? 'Open hours chauffeur service' : service,
       hours: duration === 'open' ? '0' : duration, stops: JSON.stringify(intakeStops.values())};
@@ -2413,11 +2434,14 @@ function initForm() {
       if (booking[key] != null) input.value = booking[key];
     }
     const service = booking.service_type || '';
-    if (/hour|directed/i.test(service)) serviceSelect.value = 'Hourly chauffeur service';
+    const isHourlyDup = /hour|directed/i.test(service);
+    if (hourlyToggle) hourlyToggle.checked = isHourlyDup;
+    if (isHourlyDup) serviceSelect.value = 'Hourly chauffeur service';
     else if (/arrival/i.test(service)) serviceSelect.value = 'Airport arrival';
     else if (/departure/i.test(service)) serviceSelect.value = 'Airport departure';
     else serviceSelect.value = 'Point-to-point transfer';
-    hoursSelect.value = /open hours/i.test(service) ? 'open' : String(booking.hours_booked || 0);
+    hoursSelect.value = /open hours/i.test(service) ? 'open' : String(Math.max(4, Number(booking.hours_booked || 4)));
+    if (wrapHours) wrapHours.style.display = isHourlyDup ? 'block' : 'none';
     const pickup = String(booking.pickup_datetime || '').replace(' ', 'T').slice(0,16);
     const nextDay = new Date(pickup + 'Z');
     if (Number.isFinite(nextDay.getTime())) {
@@ -2579,6 +2603,9 @@ function initForm() {
             : ' No confirmation sent.';
           const invoiceLabel = data.booking.invoice_number ? ` Draft invoice ${data.booking.invoice_number} created.` : '';
           form.reset();
+          if (hourlyToggle) hourlyToggle.checked = false;
+          if (wrapHours) wrapHours.style.display = 'none';
+          if (dInput) dInput.required = true;
           if (manualPriceToggle) manualPriceToggle.checked = false;
           if (manualPriceWrap) manualPriceWrap.style.display = 'none';
           if (manualPriceInput) {
@@ -2617,6 +2644,29 @@ window.openBookingInvoice = function(bookingId) {
     return;
   }
   window.location.href = '/invoices.html';
+};
+
+window.createOrOpenBookingInvoice = async function(bookingId) {
+  const b = App.bookings.find(x => x.id === bookingId);
+  if (b && b.invoice_id) {
+    window.location.href = `/invoices.html?edit=${encodeURIComponent(b.invoice_id)}`;
+    return;
+  }
+  try {
+    const res = await fetch('/api/dispatch/invoices/from-booking', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ booking_id: bookingId })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.id) {
+      throw Error(data.error || 'Could not create invoice for this booking.');
+    }
+    if (b) b.invoice_id = data.id;
+    window.location.href = `/invoices.html?edit=${encodeURIComponent(data.id)}`;
+  } catch (err) {
+    alert((err && err.message) || 'Could not create invoice.');
+  }
 };
 
 // Global Suggestion Applier

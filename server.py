@@ -1149,7 +1149,7 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
     - Heathrow / London City Airport: S-Class £165 + VAT, V-Class £175 + VAT, Range Rover £225 + VAT
     - Gatwick / Luton / Stansted / Farnborough: S-Class £305 + VAT, V-Class £315 + VAT, Range Rover £405 + VAT
     - Hourly: S-Class £85/hr (min 4 hrs = £340 + VAT), V-Class £95/hr (min 4 hrs = £380 + VAT), Range Rover £115/hr (min 4 hrs = £460 + VAT), 10 miles/hr included
-    - Direct point-to-point transfer: vehicle minimum (£165 / £175 / £225) + £3/one-way mile (0 included miles).
+    - Direct point-to-point & regional airport transfer (Option A): round-trip driving hours (rounded up to whole hour, min 2 hrs) x hourly rate + excess one-way miles above 10 miles/hr at £3/mile.
     - Airport Parking & Meet/Greet: £15.00 (added automatically for airport collections)
     - Airport Drop-off Charge: £7.00 (added automatically for Heathrow / Airport departures)
     - London Congestion Charge: £18.00 (added automatically if pickup or dropoff is in Congestion Charge zone)
@@ -1163,7 +1163,7 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
 
     hours_int = int(hours or 0)
     b2b_miles = round(float(base_to_base_miles) if base_to_base_miles is not None else float(distance_mi or 15.0) * 2.0, 2)
-    b2b_mins = float(base_to_base_minutes) if base_to_base_minutes is not None else (float(duration_min) * 2.0 if duration_min else max(120.0, b2b_miles * 2.8))
+    b2b_mins = float(base_to_base_minutes) if base_to_base_minutes is not None else (float(duration_min) * 2.0 if duration_min else max(120.0, b2b_miles * 1.75))
     billable_hours = 0.0
     included_miles = 0.0
     excess_miles = 0.0
@@ -1189,19 +1189,38 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
         service_label = f"Hourly Chauffeur Service ({h} Hours)"
     else:
         text = f"{pickup} {dropoff}".lower()
-        heathrow_city_kws = ["heathrow", "lhr", "t5", "t2", "t3", "t4", "city airport", "lcy", "london city"]
-        outer_airports_kws = ["gatwick", "lgw", "luton", "ltn", "stansted", "stn", "farnborough", "fab", "biggin hill", "bqh"]
+        regional_airport_kws = (
+            "birmingham", "manchester", "bristol", "edinburgh", "glasgow", "cardiff",
+            "southampton", "newcastle", "leeds", "liverpool", "east midlands", "exeter",
+            "bournemouth", "norwich", "aberdeen", "belfast", "southend", "oxford",
+        )
+        is_regional_airport = any(kw in text for kw in regional_airport_kws)
+        is_heathrow_or_lcy = (
+            not is_regional_airport
+            and (
+                any(kw in text for kw in ("heathrow", "lhr", "city airport", "lcy", "london city"))
+                or bool(re.search(r"\b(?:t[2-5]|terminal\s*[2-5])\b", text))
+            )
+        )
+        outer_airports_kws = ("gatwick", "lgw", "luton", "ltn", "stansted", "stn", "farnborough", "fab", "biggin hill", "bqh")
+
+        one_way_miles = round(max(0.0, float(distance_mi or 0.0)), 2)
+        in_heathrow_flat_zone = (
+            one_way_miles <= 30.0
+            and (base_to_base_miles is None or b2b_miles <= 75.0)
+        )
+        in_outer_airport_flat_zone = (
+            one_way_miles <= 48.0
+            and (base_to_base_miles is None or b2b_miles <= 105.0)
+        )
 
         route_priced = quote_service.requires_base_to_base_airport_pricing(pickup, dropoff)
-        if not route_priced and any(kw in text for kw in heathrow_city_kws):
+        if not route_priced and is_heathrow_or_lcy and in_heathrow_flat_zone:
             net_fare = cfg["heathrow_rate"]
             service_label = "Heathrow / London City Airport Transfer"
-        elif not route_priced and any(kw in text for kw in outer_airports_kws):
+        elif not route_priced and any(kw in text for kw in outer_airports_kws) and in_outer_airport_flat_zone:
             net_fare = cfg["outer_airports_rate"]
             service_label = "Gatwick / Luton / Stansted / Farnborough Transfer"
-        elif not route_priced and any(kw in text for kw in ("airport", "terminal", "fbo")):
-            net_fare = cfg["heathrow_rate"]
-            service_label = "Airport Transfer"
         elif route_priced:
             # Gatwick-area to/from another airport: base-to-base time & mileage
             billable_hours = round(max(2.0, b2b_mins / 60.0), 2)
@@ -1210,13 +1229,17 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
             net_fare = (billable_hours * cfg["hourly_rate"]) + (excess_miles * cfg["excess_mile_rate"])
             service_label = "Airport Transfer · Time and Mileage"
         else:
-            # Direct Point-to-Point Transfer: Vehicle minimum (£165 S / £175 V / £225 RR) + £3/mile one-way (0 included miles)
-            one_way_miles = round(max(0.0, float(distance_mi or 0.0)), 2)
-            billable_hours = 0.0
-            included_miles = 0.0
-            excess_miles = one_way_miles
-            net_fare = cfg["min_fare"] + (one_way_miles * cfg["excess_mile_rate"])
-            service_label = "Point-to-Point Transfer"
+            # Direct Transfer (Point-to-Point, Regional UK Airports, and Out-of-London Airport transfers e.g. Brighton -> Heathrow):
+            # Option A: round-trip driving hours (rounded up to whole hour with 5-min grace, min 2 hrs)
+            # x hourly rate + excess one-way miles (pickup to drop-off) above 10 miles/hr at £3/mile.
+            billable_hours = float(max(2, math.ceil(max(0.0, b2b_mins - 5.0) / 60.0)))
+            included_miles = round(billable_hours * 10.0, 2)
+            excess_miles = round(max(0.0, one_way_miles - included_miles), 2)
+            net_fare = max(
+                cfg["min_fare"],
+                (billable_hours * cfg["hourly_rate"]) + (excess_miles * cfg["excess_mile_rate"]),
+            )
+            service_label = "Airport Transfer" if (is_heathrow_or_lcy or is_regional_airport or any(kw in text for kw in outer_airports_kws)) else "Point-to-Point Transfer"
 
     net_fare = round(net_fare, 2)
 
@@ -1530,7 +1553,7 @@ def confirmation_vehicle(chauffeur, booked_tier):
     return {"name": model, "image_url": ""}
 
 
-def build_luxury_email_html(booking_ref, customer_name, pickup_addr, dropoff_addr, pickup_dt, vehicle_tier, net_fare=None, fare_amt=None, vat_amt=None, total_fare=None, service_type="Airport Transfer", passengers=1, large_cases=0, medium_cases=0, hand_luggage=0, chauffeur=None, flight=None, parking_fee=0.0, congestion_charge=0.0, card_brand=None, card_last4=None, card_auth_code=None, dropoff_fee=0.0, duration_min=0, hours_booked=0, distance_mi=0.0, special_requests="", customer_phone="", customer_email="", payment_status="PRE_AUTHORIZED", stops=()):
+def build_luxury_email_html(booking_ref, customer_name, pickup_addr, dropoff_addr, pickup_dt, vehicle_tier, net_fare=None, fare_amt=None, vat_amt=None, total_fare=None, service_type="Airport Transfer", passengers=1, large_cases=0, medium_cases=0, hand_luggage=0, chauffeur=None, flight=None, parking_fee=0.0, congestion_charge=0.0, card_brand=None, card_last4=None, card_auth_code=None, dropoff_fee=0.0, duration_min=0, hours_booked=0, distance_mi=0.0, special_requests="", customer_phone="", customer_email="", payment_status="PRE_AUTHORIZED", stops=(), chauffeur_changed=False):
     def esc(value):
         return html.escape(str(value or ""), quote=True)
 
@@ -1594,7 +1617,7 @@ def build_luxury_email_html(booking_ref, customer_name, pickup_addr, dropoff_add
     </td></tr>
     <tr><td style="padding:18px 16px;">
       <p style="margin:0 0 14px;">Dear {esc(customer_name)},</p>
-      <p style="margin:0 0 16px;">Thank you for booking with GA Chauffeurs.</p>
+      {'<p style="margin:0 0 16px;padding:12px 14px;background:#232b26;border-left:3px solid #c9b894;border-radius:4px;color:#f1f3ee;">Apologies, we had to change the chauffeur for this journey. Your new chauffeur details are below.</p>' if chauffeur_changed else '<p style="margin:0 0 16px;">Thank you for booking with GA Chauffeurs.</p>'}
       <div style="margin:0 0 14px;padding:10px;background:#fff;border:1px solid #c9b894;border-radius:6px;text-align:center;">
         {image}
       </div>
@@ -1622,10 +1645,15 @@ def build_luxury_email_html(booking_ref, customer_name, pickup_addr, dropoff_add
 """
 
 
-def build_luxury_email_text(booking_ref, customer_name, pickup_addr, dropoff_addr, pickup_dt, vehicle_name, net_fare, vat_amt, total_fare, service_type="Airport Transfer", passengers=1, large_cases=0, medium_cases=0, hand_luggage=0, flight=None, special_requests="", parking_fee=0.0, dropoff_fee=0.0, congestion_charge=0.0, card_brand=None, card_last4=None, card_auth_code=None, duration_min=0, hours_booked=0, distance_mi=0.0, chauffeur=None, customer_email="", stops=()):
+def build_luxury_email_text(booking_ref, customer_name, pickup_addr, dropoff_addr, pickup_dt, vehicle_name, net_fare, vat_amt, total_fare, service_type="Airport Transfer", passengers=1, large_cases=0, medium_cases=0, hand_luggage=0, flight=None, special_requests="", parking_fee=0.0, dropoff_fee=0.0, congestion_charge=0.0, card_brand=None, card_last4=None, card_auth_code=None, duration_min=0, hours_booked=0, distance_mi=0.0, chauffeur=None, customer_email="", stops=(), chauffeur_changed=False):
     pickup_time, _ = format_pickup_and_dropoff_times(pickup_dt)
+    intro_line = (
+        "Apologies, we had to change the chauffeur for this journey. Your new chauffeur details are below."
+        if chauffeur_changed
+        else "Thank you for booking with GA Chauffeurs."
+    )
     lines = [f"Booking confirmation · {booking_ref}", "", f"Dear {customer_name},", "",
-             "Thank you for booking with GA Chauffeurs.", ""]
+             intro_line, ""]
     if chauffeur:
         vehicle_name = confirmation_vehicle(chauffeur, vehicle_name)["name"]
         lines.extend(["Chauffeur and vehicle details", chauffeur_first_name(chauffeur),
@@ -2272,7 +2300,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             if not invoice:
                 self.send_json({"error": "Invoice not found."}, 404)
                 return
-            link = (settings.get("card_link") or invoice_card_url(invoice)
+            effective = dispatch_invoices.profile_settings(settings, invoice.get("payment_profile") or "primary")
+            link = (effective.get("card_link") or invoice_card_url(invoice)
                     if invoice["delivery"] == "sent" and not invoice["archived_at"] and invoice["balance_pence"]
                     else "")
             is_pdf = invoice_print[2] == "pdf"
@@ -3004,6 +3033,30 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                         if payload.get("id"):
                             settle_invoice_checkout(conn, int(payload["id"]), expire=True)
                         invoice_id = dispatch_invoices.manual_invoice(conn, payload)
+                    elif operation == "from-booking":
+                        conn.execute("BEGIN IMMEDIATE")
+                        bid = str(payload.get("booking_id") or "").strip()
+                        if not bid:
+                            raise ValueError("Booking ID is required.")
+                        b_row = conn.execute("SELECT * FROM bookings WHERE id=?", (bid,)).fetchone()
+                        if not b_row:
+                            raise ValueError("Booking not found.")
+                        b_dict = dict(b_row)
+                        corp_name = ""
+                        em = (b_dict.get("customer_email") or "").strip().lower()
+                        if em:
+                            c_row = conn.execute(
+                                "SELECT company_name FROM corporate_accounts WHERE lower(email)=? AND active=1 LIMIT 1",
+                                (em,),
+                            ).fetchone()
+                            if c_row and c_row["company_name"]:
+                                corp_name = c_row["company_name"].strip()
+                        invoice_id, _ = dispatch_invoices.from_booking(
+                            conn,
+                            b_dict,
+                            completed=(b_dict.get("status") == "COMPLETED"),
+                            corporate_name=corp_name,
+                        )
                     elif operation == "preferences":
                         dispatch_invoices.save_preferences(conn, payload)
                         invoice_id = None
@@ -4217,6 +4270,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         booking_status = booking["status"] if booking["chauffeur_id"] == chauffeur_id else "ASSIGNED"
 
+        prev_chauffeur_id = booking["chauffeur_id"]
+        if not prev_chauffeur_id:
+            prev_row = cursor.execute(
+                "SELECT chauffeur_id FROM action_logs WHERE booking_id = ? AND action = 'CHAUFFEUR_REMOVED' AND chauffeur_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (booking_id,),
+            ).fetchone()
+            if prev_row:
+                prev_chauffeur_id = prev_row["chauffeur_id"]
+        reassigned = bool(prev_chauffeur_id and prev_chauffeur_id != chauffeur_id)
         if booking["chauffeur_id"] and booking["chauffeur_id"] != chauffeur_id:
             cursor.execute("""
             UPDATE chauffeurs SET status = 'AVAILABLE', active_booking_id = NULL WHERE id = ?
@@ -4235,7 +4297,11 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         """, (chauffeur_id, chauffeur["vehicle_model"], chauffeur["license_plate"], booking_status, now_str, booking_id))
 
         cnf_email_id = f"CNF-{random.randint(1000, 9999)}"
-        email_subject = f"Chauffeur Assigned: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
+        email_subject = (
+            f"Chauffeur Update: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
+            if reassigned
+            else f"Chauffeur Assigned: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
+        )
         html_email = build_luxury_email_html(
             stops=journey_stops.load(booking.get("stops")),
             hours_booked=booking.get("hours_booked", 0),
@@ -4259,7 +4325,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             dropoff_fee=booking.get('dropoff_fee',0),
             congestion_charge=booking.get('congestion_charge',0),
             customer_email=booking['customer_email'],
-            payment_status=booking.get('payment_status')
+            payment_status=booking.get('payment_status'),
+            chauffeur_changed=reassigned,
         )
         plain_text_email = build_luxury_email_text(
             stops=journey_stops.load(booking.get("stops")),
@@ -4272,7 +4339,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             total_fare=booking.get('total_fare'), chauffeur=chauffeur, flight=booking.get('flight_number'),
             special_requests=booking.get('special_requests', ''), parking_fee=booking.get('parking_fee'),
             dropoff_fee=booking.get('dropoff_fee'), congestion_charge=booking.get('congestion_charge'),
-            customer_email=booking['customer_email']
+            customer_email=booking['customer_email'],
+            chauffeur_changed=reassigned,
         )
 
         send_success, _ = self.send_customer_confirmation(conn, booking["id"], booking["customer_email"], email_subject, html_email, plain_text_email)

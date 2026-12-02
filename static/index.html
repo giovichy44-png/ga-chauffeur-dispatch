@@ -75,6 +75,7 @@
         </button>
         <a href="/fleet.html" class="btn btn-secondary">Fleet &amp; Chauffeurs</a>
         <a href="/invoices.html" class="btn btn-secondary">Invoices</a>
+        <a href="/invoices.html?new=1" class="btn btn-secondary" style="border-color: var(--gold-accent); color: var(--gold-accent); font-weight: 600;">+ Create Invoice</a>
         <button type="button" class="btn btn-secondary" id="live-tracking-toggle" aria-controls="dispatch-live-tracking" aria-expanded="false" onclick="openLiveTracking()">Live Tracking</button>
         <button type="button" class="btn btn-secondary" id="dispatch-phone-push" onclick="enableDispatchPush(this)">Enable phone notifications</button>
         <button type="button" class="btn btn-secondary" onclick="openDriverCommsModal()" style="font-size: 12px; padding: 7px 11px; position: relative;" title="Live Chauffeur Messages">
@@ -240,20 +241,13 @@
 
           <form id="simple-intake-form" class="clean-form" autocomplete="off">
             
-            <!-- Service Type & Optional Hours -->
-            <div class="form-group-grid two-col">
-              <div class="field">
-                <label>Service Type * <span class="dispatch-pill" id="f-service-badge" style="padding: 2px 6px; font-size: 9px;">AUTO</span></label>
-                <select id="f-service-type">
-                  <option value="Airport arrival">Airport arrival (Heathrow, Gatwick, Luton, City, etc.)</option>
-                  <option value="Airport departure">Airport departure</option>
-                  <option value="Point-to-point transfer">Point-to-point transfer</option>
-                  <option value="Hourly chauffeur service">Hourly chauffeur service (As Directed)</option>
-                </select>
-              </div>
-
-
-            </div>
+            <!-- Auto-detected Service Type (hidden) -->
+            <select id="f-service-type" style="display:none;">
+              <option value="Point-to-point transfer" selected>Point-to-point transfer</option>
+              <option value="Airport arrival">Airport arrival</option>
+              <option value="Airport departure">Airport departure</option>
+              <option value="Hourly chauffeur service">Hourly chauffeur service (As Directed)</option>
+            </select>
 
             <!-- Customer Details -->
             <div class="form-group-grid two-col">
@@ -318,15 +312,22 @@
             </div>
 
             <div id="dispatch-new-stops"></div>
+            <!-- Optional As-Directed Hourly Hire -->
+            <div class="field" style="margin: 6px 0 10px;">
+              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:500;">
+                <input type="checkbox" id="f-hourly-toggle" style="width:16px;height:16px;margin:0;">
+                <span>Hourly chauffeur service (As Directed · 4 hrs min)</span>
+              </label>
+            </div>
             <!-- Date, Time & Vehicle -->
             <div class="field" id="wrap-hours" style="display:none">
               <label for="f-hours">How long would you like the service for?</label>
               <select id="f-hours">
-                <option value="2">2 hours · 20 miles included</option>
-                <option value="4">4 hours</option>
-                <option value="8">8 hours</option>
-                <option value="10">10 hours</option>
-                <option value="12">12 hours</option>
+                <option value="4" selected>4 hours (40 miles included)</option>
+                <option value="6">6 hours (60 miles included)</option>
+                <option value="8">8 hours (80 miles included)</option>
+                <option value="10">10 hours (80 miles included)</option>
+                <option value="12">12 hours (100 miles included)</option>
                 <option value="open">Open hours</option>
               </select>
             </div>
@@ -976,6 +977,6 @@
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
-  <script src="app.js?v=dispatch-p2p-1"></script>
+  <script src="app.js?v=dispatch-20261202"></script>
 </body>
 </html>
