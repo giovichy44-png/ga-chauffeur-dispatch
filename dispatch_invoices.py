@@ -464,8 +464,45 @@ def from_booking(conn, booking, *, completed=False, corporate_name=""):
         if completed:
             refresh_corporate_invoice(conn, grouped["invoice_id"])
         return grouped["invoice_id"], False
+    email = (booking.get("customer_email") or "").strip()
+    corp_row = None
+    if email:
+        try:
+            corp_row = conn.execute(
+                "SELECT company_name FROM corporate_accounts WHERE lower(email)=lower(?) AND active=1 LIMIT 1",
+                (email,)
+            ).fetchone()
+        except Exception:
+            corp_row = None
+    if not corporate_name and corp_row and corp_row["company_name"]:
+        corporate_name = corp_row["company_name"].strip()
     if corporate_name:
         return corporate_invoice_for_booking(conn, booking, corporate_name)
+    # If this booking is not already linked to an invoice and an open unsent draft invoice exists
+    # for the same customer email, group multiple jobs onto that single open draft invoice until sent.
+    existing = conn.execute("SELECT * FROM invoices WHERE booking_id=?", (booking["id"],)).fetchone()
+    if not existing and email:
+        open_group = conn.execute("""SELECT g.group_name FROM invoices i JOIN corporate_invoice_groups g ON g.invoice_id=i.id
+            WHERE lower(g.email)=lower(?) AND i.archived_at IS NULL
+            AND i.delivery IN ('draft','review','queued','failed') AND i.checkout_session IS NULL
+            AND NOT EXISTS (SELECT 1 FROM invoice_payments WHERE invoice_id=i.id)
+            ORDER BY i.id DESC LIMIT 1""", (email.casefold(),)).fetchone()
+        if open_group:
+            return corporate_invoice_for_booking(conn, booking, open_group["group_name"])
+        open_draft = conn.execute("""SELECT * FROM invoices
+            WHERE lower(client_email)=lower(?) AND archived_at IS NULL
+            AND delivery IN ('draft','review','queued','failed') AND checkout_session IS NULL
+            AND NOT EXISTS (SELECT 1 FROM invoice_payments WHERE invoice_id=invoices.id)
+            ORDER BY id DESC LIMIT 1""", (email.casefold(),)).fetchone()
+        if open_draft and open_draft["booking_id"] and open_draft["booking_id"] != booking["id"]:
+            group_label = (open_draft["client_name"] or booking.get("customer_name") or email).strip()
+            period = (booking.get("pickup_datetime") or today().isoformat())[:7]
+            conn.execute("INSERT OR IGNORE INTO corporate_invoice_groups VALUES (?,?,?,?)",
+                         (open_draft["id"], group_label, email.casefold(), period))
+            conn.execute("INSERT OR IGNORE INTO corporate_invoice_bookings VALUES (?,?)",
+                         (open_draft["booking_id"], open_draft["id"]))
+            conn.execute("UPDATE invoices SET booking_id=NULL WHERE id=?", (open_draft["id"],))
+            return corporate_invoice_for_booking(conn, booking, group_label)
     items = booking_invoice_items(booking)
     subtotal = sum(row["amount_pence"] for row in items)
     vat = pence(booking.get("vat_amount") or 0)
@@ -473,7 +510,6 @@ def from_booking(conn, booking, *, completed=False, corporate_name=""):
     published_total = pence(booking.get("total_fare") or 0)
     needs_review = (not total or
                     bool(published_total and published_total != total))
-    existing = conn.execute("SELECT * FROM invoices WHERE booking_id=?", (booking["id"],)).fetchone()
     if existing:
         if completed and existing["delivery"] in ("draft", "review", "queued", "failed") and not existing["manually_edited"]:
             current = annotate(conn, existing)
@@ -486,16 +522,6 @@ def from_booking(conn, booking, *, completed=False, corporate_name=""):
             if captured and invoice["paid_pence"] == 0 and captured <= invoice["balance_pence"]:
                 record_payment(conn, existing["id"], "payment", captured, "Booking payment captured", "booking:" + booking["id"])
         return existing["id"], False
-    email = (booking.get("customer_email") or "").strip()
-    corp_row = None
-    if email:
-        try:
-            corp_row = conn.execute(
-                "SELECT company_name FROM corporate_accounts WHERE lower(email)=lower(?) AND active=1 LIMIT 1",
-                (email,)
-            ).fetchone()
-        except Exception:
-            corp_row = None
     preferred_name = (corp_row["company_name"].strip() if corp_row and corp_row["company_name"] else "") or booking["customer_name"]
     client = conn.execute("""SELECT * FROM invoice_clients WHERE lower(email)=lower(?) AND archived_at IS NULL
         ORDER BY CASE WHEN lower(trim(name))=lower(trim(?)) THEN 0
@@ -638,4 +664,21 @@ def deliver(connection, invoice_id, sender, pdf_builder=None, card_url=None, *, 
         return False, "Delivery could not be confirmed. Check the mail provider before retrying."
     with connection() as conn:
         conn.execute("UPDATE invoices SET delivery=? WHERE id=?", ("sent" if sent or row["delivery"] == "sent" else "failed", invoice_id))
+        try:
+            conn.execute(
+                """INSERT INTO sent_emails(category, reference, invoice_id, booking_id, recipient, subject, status, detail, sent_at)
+                   VALUES ('INVOICE', ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    code,
+                    invoice_id,
+                    row["booking_id"],
+                    invoice["client_email"],
+                    f"GA Chauffeurs invoice {code}" + (" (Resent)" if resend else ""),
+                    "DELIVERED" if sent else "FAILED",
+                    str(error or ("Delivered" if sent else "Delivery failed"))[:300],
+                    datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+        except Exception:
+            pass
     return sent, "" if sent else "The invoice was saved, but email delivery failed."

@@ -1362,10 +1362,76 @@ def _get_ssl_context():
                 pass
     return ssl.create_default_context()
 
-def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=None, *, pdf_attachment=None):
+def fetch_unified_email_log(conn, limit=200):
+    cursor = conn.cursor()
+    cursor.execute("""
+    SELECT c.*, b.confirmation_code, b.customer_name
+    FROM confirmations c
+    LEFT JOIN bookings b ON c.booking_id = b.id
+    WHERE c.channel = 'EMAIL'
+    ORDER BY c.sent_at DESC
+    LIMIT ?
+    """, (limit,))
+    rows = []
+    for r in cursor.fetchall():
+        item = dict(r)
+        item["category"] = "CONFIRMATION"
+        item["reference"] = item.get("confirmation_code") or "-"
+        rows.append(item)
+    logged_invoice_ids = set()
+    try:
+        for r in cursor.execute("SELECT * FROM sent_emails ORDER BY sent_at DESC, id DESC LIMIT ?", (limit,)).fetchall():
+            item = dict(r)
+            if item.get("invoice_id"):
+                logged_invoice_ids.add(int(item["invoice_id"]))
+            rows.append({
+                "id": f"SENT-{item['id']}",
+                "booking_id": item.get("booking_id") or "",
+                "invoice_id": item.get("invoice_id"),
+                "channel": item.get("category") or "INVOICE",
+                "category": item.get("category") or "INVOICE",
+                "recipient": item.get("recipient") or "",
+                "confirmation_code": item.get("reference") or "-",
+                "reference": item.get("reference") or "-",
+                "subject": item.get("subject") or "",
+                "status": item.get("status") or "DELIVERED",
+                "detail": item.get("detail") or "",
+                "sent_at": item.get("sent_at") or "",
+            })
+    except Exception:
+        pass
+    try:
+        for inv in cursor.execute("SELECT id, client_name, client_email, issued, delivery, total_pence FROM invoices WHERE delivery = 'sent' AND archived_at IS NULL ORDER BY id DESC").fetchall():
+            if int(inv["id"]) in logged_invoice_ids:
+                continue
+            code = dispatch_invoices.number(inv["id"])
+            rows.append({
+                "id": f"INVHIST-{inv['id']}",
+                "booking_id": "",
+                "invoice_id": inv["id"],
+                "channel": "INVOICE",
+                "category": "INVOICE",
+                "recipient": inv["client_email"] or inv["client_name"] or "",
+                "confirmation_code": code,
+                "reference": code,
+                "subject": f"GA Chauffeurs invoice {code} ({inv['client_name']})",
+                "status": "DELIVERED",
+                "detail": "Marked sent in Invoicing",
+                "sent_at": f"{inv['issued']} (Sent)",
+            })
+    except Exception:
+        pass
+    rows.sort(key=lambda x: str(x.get("sent_at") or ""), reverse=True)
+    return rows[:limit]
+
+
+def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=None, *, pdf_attachment=None, bcc=None):
     res_key = get_configured_resend_key()
     from_addr = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
     last_error = ""
+    bcc_addr = str(bcc or "").strip()
+    if bcc_addr and bcc_addr.lower() == str(to_email or "").strip().lower():
+        bcc_addr = ""
 
     # 1. Resend API delivery if RESEND_API_KEY is configured
     if res_key:
@@ -1377,6 +1443,8 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
                 "html": html_content,
                 "text": text_content or ""
             }
+            if bcc_addr:
+                req_data["bcc"] = [bcc_addr]
             if reply_to:
                 req_data["reply_to"] = reply_to
             if pdf_attachment:
@@ -1424,10 +1492,11 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
             if html_content:
                 alternatives.attach(MIMEText(html_content, "html", "utf-8"))
 
+            recipients = [to_email] + ([bcc_addr] if bcc_addr else [])
             server = smtplib.SMTP(smtp_host, SMTP_PORT, timeout=10)
             server.starttls()
             server.login(smtp_user, smtp_pass)
-            server.sendmail(from_addr, [to_email], msg.as_string())
+            server.sendmail(from_addr, recipients, msg.as_string())
             server.quit()
             return True, "Delivered via live SMTP"
         except Exception as e:
@@ -2996,7 +3065,10 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             try:
                 if operation == "send":
                     invoice_id = int(payload.get("id") or 0)
-                    sent, message = dispatch_invoices.deliver(db.get_connection, invoice_id, send_smtp_email, invoice_pdf.build, invoice_card_url,
+                    archive_bcc = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
+                    def send_invoice_with_copy(to_email, subject, body, plain="", *, pdf_attachment=None):
+                        return send_smtp_email(to_email, subject, body, plain, pdf_attachment=pdf_attachment, bcc=archive_bcc)
+                    sent, message = dispatch_invoices.deliver(db.get_connection, invoice_id, send_invoice_with_copy, invoice_pdf.build, invoice_card_url,
                                                                resend=payload.get("resend") is True)
                     self.send_json({"success": True} if sent else {"error": message}, 200 if sent else 409)
                     return
@@ -3453,14 +3525,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         cursor.execute("SELECT * FROM chauffeurs ORDER BY id ASC")
         chauffeurs = [{key: row[key] for key in row.keys() if key != "photo_jpeg"} for row in cursor.fetchall()]
 
-        cursor.execute("""
-            SELECT c.*, b.confirmation_code, b.customer_name
-            FROM confirmations c
-            LEFT JOIN bookings b ON c.booking_id = b.id
-            ORDER BY c.sent_at DESC
-            LIMIT 40
-        """)
-        confirmations = [dict(r) for r in cursor.fetchall()]
+        confirmations = fetch_unified_email_log(conn, limit=200)
+        invoice_clients = [
+            dict(r) for r in cursor.execute(
+                "SELECT id, name, email, address FROM invoice_clients WHERE archived_at IS NULL ORDER BY lower(name) ASC"
+            ).fetchall()
+        ]
 
         cursor.execute("""
             SELECT m.*, c.name as chauffeur_name, c.license_plate, c.vehicle_model, b.confirmation_code
@@ -3479,6 +3549,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "bookings": bookings,
             "chauffeurs": chauffeurs,
             "confirmations": confirmations,
+            "invoice_clients": invoice_clients,
             "driver_messages": driver_messages,
             "pending_alerts": pending_alerts,
             "corporate_accounts": corporate_accounts,
@@ -5435,7 +5506,6 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         elif action == "EN_ROUTE_PICKUP":
             new_booking_status = "EN_ROUTE"
             details = f"Chauffeur departed for pickup: {booking['pickup_address']}."
-            sms_alert = f"GA Chauffeurs: {chauffeur['name'] if chauffeur else 'Your chauffeur'} is en route to {booking['pickup_address']}. Tracking: https://gachauffeurs.co.uk/track/{booking['confirmation_code']}"
 
         elif action == "ARRIVED":
             new_booking_status = "ARRIVED"
@@ -5446,30 +5516,16 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             nameboard = requested_nameboard(booking)
             if nameboard:
                 details += f" Nameboard: {nameboard}."
-            sms_alert = f"GA Chauffeurs: Chauffeur {chauffeur['name'] if chauffeur else ''} has arrived at {booking['pickup_address']}. Vehicle: {chauffeur['vehicle_model'] if chauffeur else ''} [{chauffeur['license_plate'] if chauffeur else ''}]."
-            recipient = str(booking.get("customer_email") or "").strip()
-            if chauffeur and "@" in recipient:
-                arrival_id = "ARRIVAL-" + booking_id
-                subject, markup, text = build_arrival_email(booking, chauffeur)
-                cursor.execute("""
-                    INSERT OR IGNORE INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
-                    VALUES (?, ?, 'EMAIL', ?, ?, ?, 'PENDING', ?)
-                """, (arrival_id, booking_id, recipient, subject, text, now_str))
-                if cursor.rowcount:
-                    arrival_email = (arrival_id, recipient, subject, markup, text)
-
 
         elif action == "ON_BOARD":
             new_booking_status = "ON_BOARD"
             details = f"Passenger {booking['customer_name']} safely on board. Commenced journey to destination."
-            sms_alert = f"GA Chauffeurs: Journey commenced to {booking['dropoff_address']}. Wi-Fi and amenities ready."
 
         elif action == "NEXT_STOP":
             new_booking_status = "NEXT_STOP"
             _, return_stop = journey_stops.split_return_stop(booking["pickup_address"], journey_stops.load(booking.get("stops")))
             stop_note = payload.get("stop_note") or return_stop or booking["dropoff_address"]
             details = f"En route to next stop: {stop_note}."
-            sms_alert = f"GA Chauffeurs: Proceeding to next stop ({stop_note}) for booking {booking['confirmation_code']}."
 
         elif action == "DROPPED_OFF":
             new_booking_status = "DROPPED_OFF"
@@ -5477,7 +5533,6 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 cursor.execute("UPDATE chauffeurs SET lat = ?, lng = ?, current_zone = ? WHERE id = ?",
                                (booking["dropoff_lat"], booking["dropoff_lng"], "Passenger Dropped Off", chauffeur_id))
             details = f"Passenger {booking['customer_name']} safely dropped off at {booking['dropoff_address']}."
-            sms_alert = f"GA Chauffeurs: Passenger dropped off at {booking['dropoff_address']} for booking {booking['confirmation_code']}."
 
         elif action == "COMPLETED" and booking.get("service_type") == "Open hours chauffeur service":
             new_booking_status = "COMPLETED"
@@ -5577,16 +5632,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         if invoice:
             result["invoice_number"] = dispatch_invoices.number(invoice[0])
             result["invoice_sent"] = False
-        if arrival_email:
-            arrival_id, recipient, subject, markup, text = arrival_email
-            delivered, _ = send_smtp_email(recipient, subject, markup, text)
-            with db.get_connection() as receipt_conn:
-                receipt_conn.execute("UPDATE confirmations SET status = ? WHERE id = ?",
-                                     ("DELIVERED" if delivered else "FAILED", arrival_id))
-            result["arrival_email_sent"] = delivered
-        if action == "ACCEPT" and acting_driver_id:
-            _, delivery_status = self._send_booking_confirmation(booking_id, {}, accepted_driver=True)
-            result["confirmation_sent"] = delivery_status == 200
+        # Customer notifications are limited to booking confirmation, amendments, and chauffeur allocation.
 
         event_payload = {
             "booking_id": booking_id,
@@ -6383,17 +6429,10 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
     def handle_get_confirmations(self):
         conn = db.get_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-        SELECT c.*, b.confirmation_code, b.customer_name
-        FROM confirmations c
-        LEFT JOIN bookings b ON c.booking_id = b.id
-        ORDER BY c.sent_at DESC
-        LIMIT 60
-        """)
-        rows = [dict(r) for r in cursor.fetchall()]
+        rows = fetch_unified_email_log(conn, limit=200)
         conn.close()
         self.send_json({"confirmations": rows, "count": len(rows)})
+
 
     def handle_resend_confirmation(self, payload):
         confirmation_id = payload.get("confirmation_id")
