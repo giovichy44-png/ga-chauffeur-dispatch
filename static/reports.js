@@ -187,14 +187,69 @@ async function loadJobs() {
   }
 }
 
+let activeJobDetail = null;
+
+async function saveJobMapSnapshotPdf() {
+  if (!activeJobDetail?.booking?.id) {
+    msg('Select a job first to save its map snapshot PDF.');
+    return;
+  }
+  const b = activeJobDetail.booking;
+  const ref = String(b.confirmation_code || b.id || 'job').replace(/[^A-Za-z0-9_-]+/g, '-');
+  const day = String(b.pickup_datetime || '').slice(0, 10).replace(/[^0-9-]+/g, '') || new Date().toISOString().slice(0, 10);
+  const filename = `GA-Job-${ref}-${day}-GPS-Tracking-Log.pdf`;
+  const pdfPath = '/api/dispatch/reports/job-snapshot-pdf?' + new URLSearchParams({ id: b.id });
+  const btn = $('btn-save-map-snapshot');
+  if (btn) { btn.disabled = true; btn.textContent = 'Creating PDF…'; }
+  msg('Generating GPS tracking map snapshot PDF…');
+  try {
+    const macDownloader = window.webkit?.messageHandlers?.dispatchDownloads;
+    if (macDownloader) {
+      macDownloader.postMessage({
+        url: new URL(pdfPath, window.location.origin).href,
+        filename,
+        folder: 'GA Chauffeur services jobs GPS tracking log'
+      });
+      msg(`Saving ${filename} into Downloads/GA Chauffeur services jobs GPS tracking log/…`);
+      return;
+    }
+    const res = await fetch(pdfPath, { cache: 'no-store' });
+    if (!res.ok) {
+      let errText = 'Could not generate map snapshot PDF.';
+      try { const j = await res.json(); if (j.error) errText = j.error; } catch (_) {}
+      throw Error(errText);
+    }
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    msg(`Downloaded ${filename} to your Downloads folder.`);
+  } catch (err) {
+    msg(err.message || 'Could not create map snapshot PDF.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Save Map Snapshot PDF'; }
+  }
+}
+
+window.onMacPdfSaved = function(savedPath) {
+  msg(`✅ Map snapshot PDF saved automatically to: ${savedPath}`);
+};
+
 async function openJobDetail(bookingId) {
   try {
     const data = await apiGet('/api/dispatch/reports/job-detail?' + new URLSearchParams({ id: bookingId }));
+    activeJobDetail = data;
     const b = data.booking;
     const card = $('job-detail-card');
     card.hidden = false;
     $('jd-title').textContent = `${b.confirmation_code} · ${b.customer_name}` + (b.corporate_company ? ` (${b.corporate_company})` : '');
-    $('jd-sub').textContent = `${b.pickup_datetime} · ${b.pickup_address} → ${b.dropoff_address} · Chauffeur: ${[b.chauffeur_call_sign, b.chauffeur_name].filter(Boolean).join(' ') || 'Unallocated'}`;
+    const stopsTxt = (data.stops || []).length ? ` (via ${(data.stops || []).join(' → ')})` : '';
+    $('jd-sub').textContent = `${b.pickup_datetime} · ${b.pickup_address} → ${b.dropoff_address}${stopsTxt} · Chauffeur: ${[b.chauffeur_call_sign, b.chauffeur_name].filter(Boolean).join(' ') || 'Unallocated'}`;
     $('jd-actions-heading').textContent = `Actions Taken (${data.actions_count})`;
 
     $('jd-actions').innerHTML = data.actions.length
@@ -210,13 +265,14 @@ async function openJobDetail(bookingId) {
 
     const msgs = [];
     for (const m of data.customer_messages || []) {
-      msgs.push(`<div class="timeline-item"><strong>Customer Chat (${esc(m.sender_role)})</strong><div>${esc(m.message)}</div><small>${esc(m.created_at)}</small></div>`);
+      msgs.push(`<div class="timeline-item"><strong>Customer Chat (${esc(m.sender || m.sender_role || '')})</strong><div>${esc(m.message)}</div><small>${esc(m.sent_at || m.created_at || '')}</small></div>`);
     }
     for (const m of data.driver_messages || []) {
       msgs.push(`<div class="timeline-item"><strong>Driver Chat (${esc(m.sender_name || m.sender_role)})</strong><div>${esc(m.message)}</div><small>${esc(m.created_at)}</small></div>`);
     }
     for (const c of data.confirmations || []) {
-      msgs.push(`<div class="timeline-item"><strong>Email (${esc(c.status)})</strong> — ${esc(c.recipient)}<div>${esc(c.subject)}</div><small>${esc(c.sent_at)}</small></div>`);
+      const ev = c.opened_at ? `Opened (${c.open_count || 1}×)` : (c.delivered_at ? 'Delivered' : c.status);
+      msgs.push(`<div class="timeline-item"><strong>Email (${esc(ev)})</strong> — ${esc(c.recipient)}<div>${esc(c.subject)}</div><small>${esc(c.sent_at)}</small></div>`);
     }
     $('jd-messages').innerHTML = msgs.length ? msgs.join('') : '<p>No messages or emails recorded for this job.</p>';
 
@@ -224,44 +280,95 @@ async function openJobDetail(bookingId) {
 
     const mapEl = $('job-audit-map');
     mapEl.innerHTML = '';
+    const gpsTrack = data.gps_track || [];
     const gpsActions = data.actions.filter(a => a.lat != null && a.lng != null);
-    $('jd-map-note').textContent = gpsActions.length
-      ? `Showing A (Pickup), B (Drop-off), and ${gpsActions.length} chauffeur GPS action pin(s) recorded during this journey.`
-      : 'Showing A (Pickup) and B (Drop-off). Chauffeur GPS action pins are recorded automatically on live trips.';
+    $('jd-map-note').textContent = gpsTrack.length >= 2
+      ? `Showing actual chauffeur GPS route taken (${gpsTrack.length} live GPS points), A (Pickup), B (Drop-off), and ${gpsActions.length} chauffeur action pin(s).`
+      : gpsActions.length
+        ? `Showing road route via ${gpsActions.length} chauffeur GPS action pin(s), A (Pickup), and B (Drop-off).`
+        : 'Showing road route from A (Pickup) to B (Drop-off). Live chauffeur GPS breadcrumbs are recorded automatically during trips.';
 
     try {
       const maps = await ensureGoogleMaps(data.maps_key);
       const map = new maps.Map(mapEl, { center: { lat: 51.5074, lng: -0.1278 }, zoom: 11, mapTypeControl: false, streetViewControl: false });
       const bounds = new maps.LatLngBounds();
-      const routePts = [];
+      let ptA = null;
+      let ptB = null;
       if (b.pickup_lat && b.pickup_lng) {
-        const ptA = { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) };
-        routePts.push(ptA);
+        ptA = { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) };
         bounds.extend(ptA);
         new maps.Marker({ map, position: ptA, label: { text: 'A', color: '#fff' }, title: 'Pickup: ' + b.pickup_address,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#15803d', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 } });
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#15803d', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 30 });
       }
       gpsActions.forEach((a, i) => {
         const pt = { lat: Number(a.lat), lng: Number(a.lng) };
-        routePts.push(pt);
         bounds.extend(pt);
         const info = `${a.action} at ${a.timestamp}` + (a.pickup_dist_mi != null ? ` · ${Number(a.pickup_dist_mi).toFixed(2)} mi from pickup` : '') + (a.dropoff_dist_mi != null ? ` · ${Number(a.dropoff_dist_mi).toFixed(2)} mi from drop-off` : '');
         const m = new maps.Marker({ map, position: pt, label: { text: String(i + 1), color: '#17211c', fontWeight: '700' }, title: info,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 10, fillColor: '#e8d6ad', fillOpacity: 1, strokeColor: '#17211c', strokeWeight: 2 } });
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 10, fillColor: '#e8d6ad', fillOpacity: 1, strokeColor: '#17211c', strokeWeight: 2 }, zIndex: 25 });
         const iw = new maps.InfoWindow({ content: `<strong>${esc(a.action)}</strong><br>${esc(a.timestamp)}<br>${esc(a.details || '')}` });
         m.addListener('click', () => iw.open({ map, anchor: m }));
       });
       if (b.dropoff_lat && b.dropoff_lng) {
-        const ptB = { lat: Number(b.dropoff_lat), lng: Number(b.dropoff_lng) };
-        routePts.push(ptB);
+        ptB = { lat: Number(b.dropoff_lat), lng: Number(b.dropoff_lng) };
         bounds.extend(ptB);
         new maps.Marker({ map, position: ptB, label: { text: 'B', color: '#fff' }, title: 'Drop-off: ' + b.dropoff_address,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#1d4ed8', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 } });
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#1d4ed8', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 30 });
       }
-      if (routePts.length >= 2) {
-        new maps.Polyline({ map, path: routePts, strokeColor: '#c9b894', strokeOpacity: 0.95, strokeWeight: 4 });
+
+      const arrowSymbol = { path: maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.6, strokeColor: '#ffffff', fillColor: '#38bdf8', fillOpacity: 1 };
+      if (gpsTrack.length >= 2) {
+        const trackPath = gpsTrack.map(p => ({ lat: Number(p.latitude), lng: Number(p.longitude) }));
+        trackPath.forEach(pt => bounds.extend(pt));
+        // Actual chauffeur GPS path with directional arrows
+        new maps.Polyline({
+          map,
+          path: trackPath,
+          strokeColor: '#2563eb',
+          strokeOpacity: 0.95,
+          strokeWeight: 5,
+          icons: [{ icon: arrowSymbol, offset: '25px', repeat: '90px' }],
+          zIndex: 20
+        });
+        if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
+      } else if (ptA && ptB && maps.DirectionsService) {
+        const dirSvc = new maps.DirectionsService();
+        const waypoints = (data.stops || []).map(addr => ({ location: addr, stopover: true }));
+        if (!waypoints.length && gpsActions.length) {
+          gpsActions.slice(0, 8).forEach(a => waypoints.push({ location: { lat: Number(a.lat), lng: Number(a.lng) }, stopover: false }));
+        }
+        dirSvc.route({
+          origin: ptA,
+          destination: ptB,
+          waypoints,
+          travelMode: maps.TravelMode.DRIVING
+        }, (result, status) => {
+          if (status === 'OK' && result?.routes?.[0]?.overview_path?.length) {
+            const roadPath = result.routes[0].overview_path;
+            roadPath.forEach(pt => bounds.extend(pt));
+            new maps.Polyline({
+              map,
+              path: roadPath,
+              strokeColor: '#2563eb',
+              strokeOpacity: 0.92,
+              strokeWeight: 5,
+              icons: [{ icon: arrowSymbol, offset: '25px', repeat: '110px' }],
+              zIndex: 15
+            });
+            if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
+          } else {
+            const fallbackPts = [ptA, ...gpsActions.map(a => ({ lat: Number(a.lat), lng: Number(a.lng) })), ptB];
+            new maps.Polyline({ map, path: fallbackPts, strokeColor: '#c9b894', strokeOpacity: 0.95, strokeWeight: 4 });
+            if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
+          }
+        });
+      } else {
+        const fallbackPts = [ptA, ...gpsActions.map(a => ({ lat: Number(a.lat), lng: Number(a.lng) })), ptB].filter(Boolean);
+        if (fallbackPts.length >= 2) {
+          new maps.Polyline({ map, path: fallbackPts, strokeColor: '#c9b894', strokeOpacity: 0.95, strokeWeight: 4 });
+        }
+        if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
       }
-      if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
     } catch (e) {
       mapEl.innerHTML = `<p style="color:#fff;padding:18px;">Map preview unavailable (${esc(e.message)}).</p>`;
     }
@@ -365,6 +472,7 @@ document.addEventListener('DOMContentLoaded', () => {
   $('btn-search-jobs').onclick = loadJobs;
   $('jobs-report-search').addEventListener('keydown', e => { if (e.key === 'Enter') loadJobs(); });
   $('btn-close-job-detail').onclick = () => { $('job-detail-card').hidden = true; };
+  $('btn-save-map-snapshot').onclick = saveJobMapSnapshotPdf;
   $('btn-refresh-audit').onclick = loadAudit;
   $('audit-user-filter').onchange = loadAudit;
   $('audit-search').addEventListener('keydown', e => { if (e.key === 'Enter') loadAudit(); });

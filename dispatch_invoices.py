@@ -138,6 +138,19 @@ def annotate(conn, invoice):
     invoice["deducted_pence"] = sum(row["amount_pence"] for row in payments if row["kind"] == "deduction")
     invoice["balance_pence"] = max(0, invoice["total_pence"] - invoice["paid_pence"] - invoice["deducted_pence"])
     invoice["paid"] = int(invoice["total_pence"] > 0 and not invoice["balance_pence"])
+    try:
+        tr = conn.execute(
+            """SELECT delivery_status, delivered_at, opened_at, open_count
+               FROM email_tracking WHERE invoice_id=? ORDER BY id DESC LIMIT 1""",
+            (invoice["id"],),
+        ).fetchone()
+        if tr:
+            invoice["email_delivery_status"] = tr["delivery_status"]
+            invoice["email_delivered_at"] = tr["delivered_at"]
+            invoice["email_opened_at"] = tr["opened_at"]
+            invoice["email_open_count"] = int(tr["open_count"] or 0)
+    except Exception:
+        pass
     return invoice
 
 

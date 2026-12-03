@@ -6,7 +6,7 @@ import re
 
 import db
 
-DISPATCH_ACTIONS = ("BOOKING_CREATED", "BOOKING_ENQUIRY", "ALLOCATION_DUE", "CHAUFFEUR_LATE", "CUSTOMER_AMENDED_BOOKING", "AMENDMENT_REQUESTED_2H", "CUSTOMER_AMENDMENT_APPROVED", "DISPATCH_AMENDED_BOOKING")
+DISPATCH_ACTIONS = ("BOOKING_CREATED", "BOOKING_ENQUIRY", "ALLOCATION_DUE", "EXTRA_STOP_DETECTED", "CUSTOMER_AMENDED_BOOKING", "AMENDMENT_REQUESTED_2H", "CUSTOMER_AMENDMENT_APPROVED", "DISPATCH_AMENDED_BOOKING")
 DRIVER_ACTIONS = ("CHAUFFEUR_ALLOCATED", "CHAUFFEUR_REMOVED", "CUSTOMER_AMENDED_BOOKING", "DISPATCH_AMENDED_BOOKING", "CUSTOMER_AMENDMENT_APPROVED", "AMENDMENT_REQUESTED_2H")
 
 
@@ -110,15 +110,6 @@ def pickup_alerts(now, eta_minutes):
                 hours = row["allocation_notice_hours"]
                 if -120 < minutes <= hours * 60:
                     candidates.append((row, "ALLOCATION_DUE", f"Still unallocated · pickup {row['pickup_datetime']} · {hours}-hour reminder"))
-            elif row["status"] == "EN_ROUTE" and not row["already_late"] and -120 < minutes <= 120:
-                if minutes <= 0:
-                    candidates.append((row, "CHAUFFEUR_LATE", f"Pickup time passed without an arrival update · {row['pickup_datetime']}"))
-                elif row["gps_at"] is not None and now.timestamp() - row["gps_at"] < 60:
-                    eta = eta_minutes(dict(row))
-                    if eta is not None and eta > minutes + 2:
-                        candidates.append((row, "CHAUFFEUR_LATE", f"Live ETA exceeds pickup time · {row['pickup_datetime']}"))
-            elif row["chauffeur_id"] and -120 < minutes <= 0:
-                candidates.append((row, "CHAUFFEUR_LATE", f"Pickup time passed without an arrival update · {row['pickup_datetime']}"))
     alerts = []
     with closing(db.get_connection()) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")

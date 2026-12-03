@@ -50,6 +50,7 @@ import dispatch_fleet
 import booking_pdf
 import invoice_pdf
 import dispatch_reports
+import extra_stops_pricing
 import quote_service
 import flight_monitor
 from prepared_pricing.zone_quote import QuoteUnavailable
@@ -530,18 +531,6 @@ def compute_live_locations(conn, now_london=None):
                 eta_min = max(1, int(round(road_mi * 2.6)))  # ~23 mph London/arterial avg
                 item["distance_to_pickup_mi"] = road_mi
                 item["eta_minutes_to_pickup"] = eta_min
-                if item.get("job_status") == "EN_ROUTE" and item.get("pickup_datetime"):
-                    p_raw = str(item["pickup_datetime"]).strip().replace("T", " ")[:16]
-                    for fmt in ("%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M"):
-                        try:
-                            scheduled = datetime.strptime(p_raw, fmt)
-                            mins_until = (scheduled - now_london).total_seconds() / 60.0
-                            delay = round(eta_min - mins_until, 1)
-                            if delay > 1.0:
-                                item["delay_minutes"] = delay
-                            break
-                        except ValueError:
-                            continue
         out.append(item)
     return out
 
@@ -831,7 +820,9 @@ def is_public_request(method, path):
         "/api/driver/message"
     ):
         return True
-    if path.startswith("/api/track/"):
+    if path.startswith("/api/track/") or path.startswith("/api/email-track/"):
+        return True
+    if method == "POST" and clean_path == "/api/webhooks/resend":
         return True
     return False
 
@@ -1535,8 +1526,224 @@ def _get_ssl_context():
                 pass
     return ssl.create_default_context()
 
+_EMAIL_TRACK_TLS = threading.local()
+TRACKING_PIXEL_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+
+def _inject_tracking_pixel(html_content, tracking_token):
+    if not html_content or not tracking_token:
+        return html_content
+    pixel_url = f"https://dispatch.gachauffeurs.co.uk/api/email-track/{tracking_token}.gif"
+    img_tag = f'<img src="{pixel_url}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;overflow:hidden;">'
+    lower = html_content.lower()
+    idx = lower.rfind("</body>")
+    if idx != -1:
+        return html_content[:idx] + img_tag + html_content[idx:]
+    return html_content + img_tag
+
+
+def record_email_tracking_event(event_type, *, tracking_token=None, resend_email_id=None, notify=True):
+    """Update delivery/open status for a tracked email/invoice and notify Dispatch live."""
+    ev = str(event_type or "").strip().lower()
+    if ev in ("email.delivered", "delivered"):
+        norm = "DELIVERED"
+    elif ev in ("email.opened", "opened"):
+        norm = "OPENED"
+    elif ev in ("email.bounced", "bounced", "email.complained", "complained"):
+        norm = "BOUNCED"
+    else:
+        return None
+
+    now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_connection() as conn:
+        if tracking_token:
+            row = conn.execute("SELECT * FROM email_tracking WHERE tracking_token = ?", (tracking_token,)).fetchone()
+        elif resend_email_id:
+            row = conn.execute("SELECT * FROM email_tracking WHERE resend_email_id = ?", (resend_email_id,)).fetchone()
+        else:
+            return None
+        if not row:
+            return None
+        item = dict(row)
+        prev_status = str(item.get("delivery_status") or "SENT").upper()
+        prev_opens = int(item.get("open_count") or 0)
+        new_status = prev_status
+        delivered_at = item.get("delivered_at")
+        opened_at = item.get("opened_at")
+        open_count = prev_opens
+        should_notify = False
+
+        if norm == "DELIVERED":
+            if not delivered_at:
+                delivered_at = now_ts
+                should_notify = True
+            if prev_status != "OPENED":
+                new_status = "DELIVERED"
+        elif norm == "OPENED":
+            if not delivered_at:
+                delivered_at = now_ts
+            if not opened_at:
+                opened_at = now_ts
+            open_count = prev_opens + 1
+            new_status = "OPENED"
+            should_notify = True
+        elif norm == "BOUNCED":
+            new_status = "BOUNCED"
+            should_notify = prev_status != "BOUNCED"
+
+        conn.execute(
+            """UPDATE email_tracking
+               SET delivery_status = ?, delivered_at = ?, opened_at = ?, open_count = ?, last_event_at = ?
+               WHERE id = ?""",
+            (new_status, delivered_at, opened_at, open_count, now_ts, item["id"]),
+        )
+        tok = item["tracking_token"]
+        conn.execute(
+            """UPDATE confirmations
+               SET status = CASE WHEN ? = 'OPENED' THEN 'OPENED' WHEN ? = 'BOUNCED' THEN 'FAILED' ELSE 'DELIVERED' END,
+                   delivered_at = COALESCE(delivered_at, ?),
+                   opened_at = COALESCE(opened_at, ?),
+                   open_count = ?
+               WHERE tracking_token = ?""",
+            (new_status, new_status, delivered_at, opened_at, open_count, tok),
+        )
+        conn.execute(
+            """UPDATE sent_emails
+               SET status = CASE WHEN ? = 'OPENED' THEN 'OPENED' WHEN ? = 'BOUNCED' THEN 'FAILED' ELSE 'DELIVERED' END,
+                   delivered_at = COALESCE(delivered_at, ?),
+                   opened_at = COALESCE(opened_at, ?),
+                   open_count = ?
+               WHERE tracking_token = ?""",
+            (new_status, new_status, delivered_at, opened_at, open_count, tok),
+        )
+        conn.commit()
+
+    payload = {
+        "tracking_token": item["tracking_token"],
+        "category": item.get("category") or "CONFIRMATION",
+        "reference": item.get("reference") or "",
+        "recipient": item.get("recipient") or "",
+        "subject": item.get("subject") or "",
+        "booking_id": item.get("booking_id"),
+        "invoice_id": item.get("invoice_id"),
+        "event": norm,
+        "delivery_status": new_status,
+        "delivered_at": delivered_at,
+        "opened_at": opened_at,
+        "open_count": open_count,
+        "timestamp": now_ts,
+    }
+    if notify and should_notify:
+        kind_label = "Invoice" if payload["category"] == "INVOICE" else ("Arrival email" if payload["category"] == "ARRIVAL" else "Booking email")
+        verb = "opened" if norm == "OPENED" else ("delivered to" if norm == "DELIVERED" else "bounced for")
+        msg = f"{kind_label} {payload['reference']} {verb} {payload['recipient']}"
+        if norm == "OPENED" and open_count > 1:
+            msg += f" ({open_count}x)"
+        payload["message"] = msg
+        dispatch_push.notify(msg)
+        broadcast_event("email_status_update", payload)
+    return payload
+
+
+def send_tracked_email(to_email, subject, html_content, text_content="", *, category="CONFIRMATION", reference="", booking_id=None, invoice_id=None, reply_to=None, pdf_attachment=None, archive_bcc=None):
+    """Send an email with open/delivery tracking and log into email_tracking."""
+    token = secrets.token_urlsafe(18)
+    tracked_html = _inject_tracking_pixel(html_content, token)
+    _EMAIL_TRACK_TLS.last_resend_id = None
+    ok, note = send_smtp_email(to_email, subject, tracked_html, text_content, reply_to=reply_to, pdf_attachment=pdf_attachment)
+    resend_id = getattr(_EMAIL_TRACK_TLS, "last_resend_id", None)
+    # Send archive BCC copy separately without the tracking pixel so internal views never cause false opens
+    bcc_addr = str(archive_bcc or "").strip()
+    if ok and bcc_addr and bcc_addr.lower() != str(to_email or "").strip().lower():
+        try:
+            send_smtp_email(bcc_addr, f"[Copy] {subject}", html_content, text_content, reply_to=reply_to, pdf_attachment=pdf_attachment)
+        except Exception:
+            pass
+    now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+    initial_status = "SENT" if (ok and resend_id) else ("DELIVERED" if ok else "FAILED")
+    delivered_at = now_ts if (ok and not resend_id) else None
+    try:
+        with db.get_connection() as conn:
+            conn.execute(
+                """INSERT INTO email_tracking (
+                       tracking_token, resend_email_id, category, reference, booking_id, invoice_id,
+                       recipient, subject, delivery_status, sent_at, delivered_at, last_event_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    token, resend_id, category, str(reference or ""), booking_id, invoice_id,
+                    str(to_email or ""), str(subject or ""), initial_status, now_ts, delivered_at, now_ts,
+                ),
+            )
+            conn.commit()
+    except Exception:
+        pass
+    _EMAIL_TRACK_TLS.last_tracking = {"tracking_token": token, "resend_email_id": resend_id, "delivered_at": delivered_at}
+    if ok and not resend_id:
+        # SMTP confirmed delivery immediately
+        kind_label = "Invoice" if category == "INVOICE" else ("Arrival email" if category == "ARRIVAL" else "Booking email")
+        broadcast_event("email_status_update", {
+            "tracking_token": token, "category": category, "reference": str(reference or ""),
+            "recipient": str(to_email or ""), "subject": str(subject or ""),
+            "booking_id": booking_id, "invoice_id": invoice_id,
+            "event": "DELIVERED", "delivery_status": "DELIVERED", "delivered_at": now_ts,
+            "opened_at": None, "open_count": 0, "timestamp": now_ts,
+            "message": f"{kind_label} {reference} delivered to {to_email}",
+        })
+    return ok, note
+
+
+def poll_resend_email_statuses():
+    """Check Resend API for delivery & open events on recent emails (no external webhook setup needed)."""
+    res_key = get_configured_resend_key()
+    if not res_key:
+        return
+    cutoff = (datetime.now(ZoneInfo("Europe/London")) - timedelta(hours=72)).strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_connection() as conn:
+        pending_rows = conn.execute(
+            """SELECT id, tracking_token, resend_email_id, delivery_status
+               FROM email_tracking
+               WHERE resend_email_id IS NOT NULL AND resend_email_id <> ''
+                 AND delivery_status IN ('SENT', 'DELIVERED')
+                 AND sent_at >= ?
+               ORDER BY id DESC LIMIT 40""",
+            (cutoff,),
+        ).fetchall()
+    for row in pending_rows:
+        rid = row["resend_email_id"]
+        try:
+            req = urllib.request.Request(
+                f"https://api.resend.com/emails/{urllib.parse.quote(rid, safe='')}",
+                headers={
+                    "Authorization": f"Bearer {res_key}",
+                    "User-Agent": "GAChauffeurs-Dispatch/1.0 (+https://gachauffeurs.co.uk)",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8, context=_get_ssl_context()) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            last_event = str(data.get("last_event") or "").strip().lower()
+            if last_event == "delivered" and row["delivery_status"] == "SENT":
+                record_email_tracking_event("delivered", tracking_token=row["tracking_token"])
+            elif last_event == "opened" and row["delivery_status"] != "OPENED":
+                record_email_tracking_event("opened", tracking_token=row["tracking_token"])
+            elif last_event in ("bounced", "complained"):
+                record_email_tracking_event(last_event, tracking_token=row["tracking_token"])
+        except Exception:
+            continue
+
+
 def fetch_unified_email_log(conn, limit=200):
     cursor = conn.cursor()
+    track_by_token = {}
+    track_by_invoice = {}
+    try:
+        for tr in cursor.execute("SELECT * FROM email_tracking ORDER BY id DESC LIMIT 500").fetchall():
+            d = dict(tr)
+            track_by_token[d["tracking_token"]] = d
+            if d.get("invoice_id") and int(d["invoice_id"]) not in track_by_invoice:
+                track_by_invoice[int(d["invoice_id"])] = d
+    except Exception:
+        pass
+
     cursor.execute("""
     SELECT c.*, b.confirmation_code, b.customer_name
     FROM confirmations c
@@ -1548,15 +1755,27 @@ def fetch_unified_email_log(conn, limit=200):
     rows = []
     for r in cursor.fetchall():
         item = dict(r)
-        item["category"] = "CONFIRMATION"
+        subj_low = str(item.get("subject") or "").lower()
+        item["category"] = "ARRIVAL" if "arrived" in subj_low else "CONFIRMATION"
         item["reference"] = item.get("confirmation_code") or "-"
+        tr = track_by_token.get(item.get("tracking_token"))
+        if tr:
+            item["delivery_status"] = tr.get("delivery_status") or item.get("status")
+            item["delivered_at"] = tr.get("delivered_at") or item.get("delivered_at")
+            item["opened_at"] = tr.get("opened_at") or item.get("opened_at")
+            item["open_count"] = int(tr.get("open_count") or item.get("open_count") or 0)
+        else:
+            item["delivery_status"] = item.get("status") or "DELIVERED"
+            item["open_count"] = int(item.get("open_count") or 0)
         rows.append(item)
     logged_invoice_ids = set()
     try:
         for r in cursor.execute("SELECT * FROM sent_emails ORDER BY sent_at DESC, id DESC LIMIT ?", (limit,)).fetchall():
             item = dict(r)
-            if item.get("invoice_id"):
-                logged_invoice_ids.add(int(item["invoice_id"]))
+            inv_id = int(item["invoice_id"]) if item.get("invoice_id") else None
+            if inv_id:
+                logged_invoice_ids.add(inv_id)
+            tr = track_by_token.get(item.get("tracking_token")) or (track_by_invoice.get(inv_id) if inv_id else None)
             rows.append({
                 "id": f"SENT-{item['id']}",
                 "booking_id": item.get("booking_id") or "",
@@ -1567,7 +1786,11 @@ def fetch_unified_email_log(conn, limit=200):
                 "confirmation_code": item.get("reference") or "-",
                 "reference": item.get("reference") or "-",
                 "subject": item.get("subject") or "",
-                "status": item.get("status") or "DELIVERED",
+                "status": (tr.get("delivery_status") if tr else None) or item.get("status") or "DELIVERED",
+                "delivery_status": (tr.get("delivery_status") if tr else None) or item.get("status") or "DELIVERED",
+                "delivered_at": (tr.get("delivered_at") if tr else None) or item.get("delivered_at"),
+                "opened_at": (tr.get("opened_at") if tr else None) or item.get("opened_at"),
+                "open_count": int((tr.get("open_count") if tr else None) or item.get("open_count") or 0),
                 "detail": item.get("detail") or "",
                 "sent_at": item.get("sent_at") or "",
             })
@@ -1578,6 +1801,7 @@ def fetch_unified_email_log(conn, limit=200):
             if int(inv["id"]) in logged_invoice_ids:
                 continue
             code = dispatch_invoices.number(inv["id"])
+            tr = track_by_invoice.get(int(inv["id"]))
             rows.append({
                 "id": f"INVHIST-{inv['id']}",
                 "booking_id": "",
@@ -1588,7 +1812,11 @@ def fetch_unified_email_log(conn, limit=200):
                 "confirmation_code": code,
                 "reference": code,
                 "subject": f"GA Chauffeurs invoice {code} ({inv['client_name']})",
-                "status": "DELIVERED",
+                "status": (tr.get("delivery_status") if tr else None) or "DELIVERED",
+                "delivery_status": (tr.get("delivery_status") if tr else None) or "DELIVERED",
+                "delivered_at": tr.get("delivered_at") if tr else None,
+                "opened_at": tr.get("opened_at") if tr else None,
+                "open_count": int(tr.get("open_count") or 0) if tr else 0,
                 "detail": "Marked sent in Invoicing",
                 "sent_at": f"{inv['issued']} (Sent)",
             })
@@ -1635,6 +1863,14 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
             )
             with urllib.request.urlopen(req, timeout=12, context=_get_ssl_context()) as response:
                 if response.status in (200, 201):
+                    try:
+                        resp_raw = response.read()
+                        if resp_raw:
+                            resp_json = json.loads(resp_raw.decode("utf-8"))
+                            if isinstance(resp_json, dict) and resp_json.get("id"):
+                                _EMAIL_TRACK_TLS.last_resend_id = str(resp_json["id"])
+                    except Exception:
+                        pass
                     return True, "Delivered via Resend API"
         except Exception as e:
             last_error = f"Resend error: {e}"
@@ -2438,6 +2674,23 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.handle_public_get_booking(query)
             return
 
+        # Public Email Open Tracking Pixel (1x1 transparent GIF)
+        email_track_match = re.fullmatch(r"/api/email-track/([A-Za-z0-9_-]{8,80})\.gif", path)
+        if email_track_match:
+            token = email_track_match.group(1)
+            try:
+                record_email_tracking_event("opened", tracking_token=token)
+            except Exception:
+                pass
+            self.send_response(200)
+            self.send_header("Content-Type", "image/gif")
+            self.send_header("Content-Length", str(len(TRACKING_PIXEL_GIF)))
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.end_headers()
+            self.wfile.write(TRACKING_PIXEL_GIF)
+            return
+
         # Dedicated Standalone Chauffeur Driver App (available on both dispatch and website domain)
         if path.rstrip("/") == "/driver" or path == "/driver.html":
             self.handle_serve_driver_app()
@@ -2614,6 +2867,27 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Job not found."}, 404)
                 return
             self.send_json(detail, cache_control="no-store")
+            return
+
+        if path == "/api/dispatch/reports/job-snapshot-pdf":
+            bid = (query.get("id") or [""])[0].strip()
+            with db.get_connection() as conn:
+                detail = dispatch_reports.job_audit_detail(conn, bid, maps_key=GOOGLE_PLACES_BROWSER_KEY)
+            if not detail:
+                self.send_json({"error": "Job not found."}, 404)
+                return
+            pdf_bytes = dispatch_reports.build_job_snapshot_pdf(detail)
+            b = detail["booking"]
+            ref = re.sub(r"[^A-Za-z0-9_-]+", "-", str(b.get("confirmation_code") or b.get("id") or "job")).strip("-")
+            pickup_day = re.sub(r"[^0-9-]+", "", str(b.get("pickup_datetime") or "")[:10]) or datetime.now().strftime("%Y-%m-%d")
+            filename = f"GA-Job-{ref}-{pickup_day}-GPS-Tracking-Log.pdf"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(pdf_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(pdf_bytes)
             return
 
         if path == "/api/dispatch/fleet":
@@ -3185,6 +3459,16 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 self.send_json({"error": "Invalid username or password"}, 401)
                 return
 
+        if path == "/api/webhooks/resend":
+            if isinstance(payload, dict):
+                ev_type = str(payload.get("type") or "")
+                ev_data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+                rid = str(ev_data.get("email_id") or ev_data.get("id") or "").strip()
+                if ev_type and rid:
+                    record_email_tracking_event(ev_type, resend_email_id=rid)
+            self.send_json({"received": True})
+            return
+
         if path == "/api/public/booking-amend":
             self.handle_public_booking_amend(payload)
             return
@@ -3240,7 +3524,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     conn.execute("DELETE FROM chauffeur_live_locations WHERE chauffeur_id = ?", (chauffeur["id"],))
                 else:
                     active_booking = conn.execute("""
-                        SELECT id FROM bookings WHERE chauffeur_id = ?
+                        SELECT id, status FROM bookings WHERE chauffeur_id = ?
                         AND status IN ('EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF')
                         ORDER BY CASE status WHEN 'ON_BOARD' THEN 0 WHEN 'NEXT_STOP' THEN 0
                                              WHEN 'ARRIVED' THEN 1 ELSE 2 END, updated_at DESC, id DESC
@@ -3271,6 +3555,28 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             longitude=excluded.longitude, accuracy=excluded.accuracy,
                             updated_at=excluded.updated_at, heading=excluded.heading, booking_id=excluded.booking_id
                     """, (chauffeur["id"], *coordinates, now, heading, active_booking["id"] if active_booking else None))
+                    if active_booking:
+                        last_bc = conn.execute(
+                            "SELECT latitude, longitude, recorded_at FROM job_gps_breadcrumbs WHERE booking_id = ? ORDER BY id DESC LIMIT 1",
+                            (active_booking["id"],),
+                        ).fetchone()
+                        should_log_bc = True
+                        if last_bc:
+                            moved_mi = haversine_miles(last_bc["latitude"], last_bc["longitude"], coordinates[0], coordinates[1])
+                            try:
+                                prev_t = datetime.fromisoformat(str(last_bc["recorded_at"]).replace("Z", "+00:00")).timestamp()
+                                elapsed_s = now - prev_t
+                            except Exception:
+                                elapsed_s = 999
+                            if moved_mi is not None and moved_mi < 0.01 and elapsed_s < 20:
+                                should_log_bc = False
+                        if should_log_bc:
+                            conn.execute(
+                                """INSERT INTO job_gps_breadcrumbs (booking_id, chauffeur_id, latitude, longitude, accuracy, heading, status, recorded_at)
+                                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                                (active_booking["id"], chauffeur["id"], coordinates[0], coordinates[1], coordinates[2],
+                                 heading, active_booking["status"], datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")),
+                            )
             self.send_json({"success": True}, cache_control="no-store")
             return
 
@@ -3395,12 +3701,25 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 if operation == "send":
                     invoice_id = int(payload.get("id") or 0)
                     archive_bcc = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
+                    inv_code = dispatch_invoices.number(invoice_id)
                     def send_invoice_with_copy(to_email, subject, body, plain="", *, pdf_attachment=None):
-                        return send_smtp_email(to_email, subject, body, plain, pdf_attachment=pdf_attachment, bcc=archive_bcc)
+                        return send_tracked_email(
+                            to_email, subject, body, plain,
+                            category="INVOICE", reference=inv_code, invoice_id=invoice_id,
+                            pdf_attachment=pdf_attachment, archive_bcc=archive_bcc,
+                        )
                     sent, message = dispatch_invoices.deliver(db.get_connection, invoice_id, send_invoice_with_copy, invoice_pdf.build, invoice_card_url,
                                                                resend=payload.get("resend") is True)
+                    track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
                     with db.get_connection() as aconn:
-                        record_user_audit(aconn, actor, "INVOICE_EMAILED", "invoice", dispatch_invoices.number(invoice_id),
+                        if sent and track_meta.get("tracking_token"):
+                            aconn.execute(
+                                """UPDATE sent_emails SET tracking_token=?, resend_email_id=?, delivered_at=?
+                                   WHERE id=(SELECT id FROM sent_emails WHERE invoice_id=? ORDER BY id DESC LIMIT 1)""",
+                                (track_meta.get("tracking_token"), track_meta.get("resend_email_id"),
+                                 track_meta.get("delivered_at"), invoice_id),
+                            )
+                        record_user_audit(aconn, actor, "INVOICE_EMAILED", "invoice", inv_code,
                                           "Sent invoice email" if sent else f"Invoice send failed: {message}")
                     self.send_json({"success": True} if sent else {"error": message}, 200 if sent else 409)
                     return
@@ -3703,6 +4022,18 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.handle_resolve_amendment(booking_id, payload)
             return
 
+        if path.endswith("/calculate-extra-stop"):
+            parts = path.split("/")
+            booking_id = parts[3]
+            self.handle_calculate_extra_stop(booking_id, payload)
+            return
+
+        if path.endswith("/approve-extra-charge"):
+            parts = path.split("/")
+            booking_id = parts[3]
+            self.handle_approve_extra_charge(booking_id, payload)
+            return
+
         if path == "/api/bookings/clear-all":
             self.send_json({"error": "Bookings and history cannot be cleared."}, 409)
             return
@@ -3883,8 +4214,20 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         pending_alerts = booking_alerts.pending(conn)
         corporate_accounts = list_corporate_accounts(conn)
-        live_rows = compute_live_locations(conn)
-        delay_alerts = [row for row in live_rows if (row.get("delay_minutes") or 0) > 1.0]
+        delay_alerts = []
+        recent_email_events = []
+        try:
+            recent_email_events = [
+                dict(r) for r in cursor.execute(
+                    """SELECT tracking_token, category, reference, recipient, subject,
+                              delivery_status, sent_at, delivered_at, opened_at, open_count, last_event_at
+                       FROM email_tracking
+                       WHERE delivery_status IN ('DELIVERED', 'OPENED', 'BOUNCED')
+                       ORDER BY last_event_at DESC, id DESC LIMIT 30"""
+                ).fetchall()
+            ]
+        except Exception:
+            recent_email_events = []
         current_user = resolve_auth_user(self.headers) or {"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin", "role": "admin"}
         conn.close()
         self.send_json({
@@ -3895,6 +4238,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "driver_messages": driver_messages,
             "pending_alerts": pending_alerts,
             "delay_alerts": delay_alerts,
+            "recent_email_events": recent_email_events,
             "corporate_accounts": corporate_accounts,
             "current_user": {
                 "username": current_user.get("username"),
@@ -3967,7 +4311,18 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             attachment = self.booking_pdf_attachment(conn, booking_id)
         except (LookupError, OSError, ValueError) as error:
             return False, f"Could not prepare the booking confirmation PDF: {error}"
-        return send_smtp_email(recipient, subject, markup, text, pdf_attachment=attachment)
+        ref = ""
+        try:
+            row = conn.execute("SELECT confirmation_code FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+            if row:
+                ref = row["confirmation_code"] or ""
+        except Exception:
+            pass
+        return send_tracked_email(
+            recipient, subject, markup, text,
+            category="CONFIRMATION", reference=ref, booking_id=booking_id,
+            pdf_attachment=attachment,
+        )
 
     def handle_booking_confirmation_pdf(self, booking_id):
         try:
@@ -4412,7 +4767,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             stripe_intent_id, now_str, now_str
         ))
 
-        cursor.execute("UPDATE bookings SET dropoff_fee=?, stops=? WHERE id=?", (dropoff_fee, json.dumps(stops), booking_id))
+        send_arrival_notification = 0 if payload.get("send_arrival_notification") is False else 1
+        send_booking_confirmation_pref = 1 if send_confirmation else 0
+        cursor.execute(
+            "UPDATE bookings SET dropoff_fee=?, stops=?, send_booking_confirmation=?, send_arrival_notification=? WHERE id=?",
+            (dropoff_fee, json.dumps(stops), send_booking_confirmation_pref, send_arrival_notification, booking_id),
+        )
 
         vehicle_name = VEHICLE_CONFIGS[normalized_vehicle]["name"]
         full_pickup_addr = payload["pickup_address"] + (f" ({pickup_unit})" if pickup_unit else "")
@@ -4530,13 +4890,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             send_smtp_email(owner_inbox, owner_subject, owner_html, owner_text, reply_to=payload["customer_email"])
             cnf_email_id = f"CNF-{random.randint(1000, 9999)}"
             email_status = "DELIVERED" if send_success else "FAILED"
+            track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
 
             cursor.execute("""
-            INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 cnf_email_id, booking_id, "EMAIL", payload["customer_email"],
-                email_subject, plain_text_email, email_status, now_str
+                email_subject, plain_text_email, email_status, now_str,
+                track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at")
             ))
 
             cnf_sms_id = f"CNF-{random.randint(1000, 9999)}"
@@ -4715,78 +5077,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             status = ?, updated_at = ? WHERE id = ?
         """, (chauffeur_id, chauffeur["vehicle_model"], chauffeur["license_plate"], booking_status, now_str, booking_id))
 
-        cnf_email_id = f"CNF-{random.randint(1000, 9999)}"
-        email_subject = (
-            f"Chauffeur Update: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
-            if reassigned
-            else f"Chauffeur Assigned: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
-        )
-        html_email = build_luxury_email_html(
-            stops=journey_stops.load(booking.get("stops")),
-            hours_booked=booking.get("hours_booked", 0),
-            booking_ref=booking['confirmation_code'],
-            customer_name=booking['customer_name'],
-            pickup_addr=booking['pickup_address'],
-            dropoff_addr=booking['dropoff_address'],
-            pickup_dt=booking['pickup_datetime'],
-            vehicle_tier=booking['vehicle_class'],
-            net_fare=booking.get('fare_amount', 165.0),
-            vat_amt=booking.get('vat_amount'),
-            total_fare=booking.get('total_fare'),
-            service_type=booking.get('service_type', 'Airport Transfer'),
-            passengers=booking.get('passenger_count', 1),
-            large_cases=booking.get('large_cases', 0),
-            medium_cases=booking.get('medium_cases', 0),
-            hand_luggage=booking.get('hand_luggage', 0),
-            chauffeur=chauffeur,
-            flight=booking.get('flight_number'),
-            parking_fee=booking.get('parking_fee',0),
-            dropoff_fee=booking.get('dropoff_fee',0),
-            congestion_charge=booking.get('congestion_charge',0),
-            customer_email=booking['customer_email'],
-            payment_status=booking.get('payment_status'),
-            chauffeur_changed=reassigned,
-        )
-        plain_text_email = build_luxury_email_text(
-            stops=journey_stops.load(booking.get("stops")),
-            hours_booked=booking.get("hours_booked", 0),
-            service_type=booking["service_type"],
-            booking_ref=booking['confirmation_code'], customer_name=booking['customer_name'],
-            pickup_addr=booking['pickup_address'], dropoff_addr=booking['dropoff_address'],
-            pickup_dt=booking['pickup_datetime'], vehicle_name=booking['vehicle_class'],
-            net_fare=booking.get('fare_amount'), vat_amt=booking.get('vat_amount'),
-            total_fare=booking.get('total_fare'), chauffeur=chauffeur, flight=booking.get('flight_number'),
-            special_requests=booking.get('special_requests', ''), parking_fee=booking.get('parking_fee'),
-            dropoff_fee=booking.get('dropoff_fee'), congestion_charge=booking.get('congestion_charge'),
-            customer_email=booking['customer_email'],
-            chauffeur_changed=reassigned,
-        )
-
-        send_success, _ = self.send_customer_confirmation(conn, booking["id"], booking["customer_email"], email_subject, html_email, plain_text_email)
-
-        cursor.execute("""
-        INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            cnf_email_id, booking_id, "EMAIL", booking["customer_email"],
-            email_subject, plain_text_email, "DELIVERED" if send_success else "FAILED", now_str
-        ))
-
-        cnf_sms_id = f"CNF-{random.randint(1000, 9999)}"
-        sms_content = (
-            f"GA Chauffeurs: {chauffeur['name']} is assigned to your trip {booking['confirmation_code']}. "
-            f"Vehicle: {chauffeur['vehicle_model']} [{chauffeur['license_plate']}]. "
-            f"Direct Line: {chauffeur['phone']}"
-        )
-
-        cursor.execute("""
-        INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            cnf_sms_id, booking_id, "SMS", booking["customer_phone"],
-            f"Chauffeur Assigned {booking['confirmation_code']}", sms_content, "DELIVERED", now_str
-        ))
-
+        # Only Booking Confirmation and Chauffeur Arrival notifications are sent to the booker.
+        # Do not send separate Chauffeur Assigned / Chauffeur Update emails automatically on allocation.
         self.log_booking_action(conn, booking_id, chauffeur_id, "CHAUFFEUR_ALLOCATED", "Dispatch account",
                                 f"Chauffeur allocated: {chauffeur['name']} · {chauffeur['vehicle_model']} ({chauffeur['license_plate']})")
 
@@ -4906,6 +5198,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             include_vat = bool(float(booking.get("vat_amount") or 0) > 0 or float(booking.get("fare_amount") or 0) == 0)
         vat_amount = round(taxable * 0.20, 2) if include_vat else 0.0
         total_fare = round(taxable + vat_amount + congestion_charge, 2)
+        send_booking_confirmation_pref = (
+            1 if payload.get("send_booking_confirmation") else 0
+        ) if "send_booking_confirmation" in payload else int(booking.get("send_booking_confirmation", 1) or 0)
+        send_arrival_notification_pref = (
+            1 if payload.get("send_arrival_notification") else 0
+        ) if "send_arrival_notification" in payload else int(booking.get("send_arrival_notification", 1) or 0)
 
         cursor.execute("""
             UPDATE bookings SET
@@ -4932,6 +5230,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 congestion_charge = ?,
                 vat_amount = ?,
                 total_fare = ?,
+                send_booking_confirmation = ?,
+                send_arrival_notification = ?,
                 updated_at = ?
             WHERE id = ?
         """, (
@@ -4940,6 +5240,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             passenger_count, luggage_count, large_cases, medium_cases, hand_luggage,
             special_requests, encoded_stops, waiting_fee, extra_stops_fee, net_fare,
             parking_fee, dropoff_fee, congestion_charge, vat_amount, total_fare,
+            send_booking_confirmation_pref, send_arrival_notification_pref,
             now_str, real_id
         ))
         corporate_account_saved = None
@@ -5098,10 +5399,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         ok, note = self.send_customer_confirmation(conn, real_id, recipient, subject, html_body, text_body)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cnf_id = f"CNF-{uuid.uuid4().hex}"
+        track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
         cursor.execute("""
-            INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
-            VALUES (?, ?, 'EMAIL', ?, ?, ?, ?, ?)
-        """, (cnf_id, real_id, recipient, subject, text_body, "DELIVERED" if ok else "FAILED", now_str))
+            INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
+            VALUES (?, ?, 'EMAIL', ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (cnf_id, real_id, recipient, subject, text_body, "DELIVERED" if ok else "FAILED", now_str,
+              track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at")))
         conn.commit()
         conn.close()
         if not ok:
@@ -5402,7 +5705,10 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             conn.commit()
             conn.close()
             broadcast_event("booking_updated", {"booking_id": real_id})
-            self.handle_send_booking_confirmation(real_id, {"recipient_email": booking.get("customer_email")})
+            if booking.get("send_booking_confirmation", 1):
+                self.handle_send_booking_confirmation(real_id, {"recipient_email": booking.get("customer_email")})
+            else:
+                self.send_json({"success": True, "decision": "APPROVED", "confirmation_sent": False})
             return
         else:
             cursor.execute("UPDATE bookings SET pending_amendment = NULL, updated_at = ? WHERE id = ?", (now_str, real_id))
@@ -5418,6 +5724,138 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     f"Dear {booking.get('customer_name')},\nPlease call our Dispatch Desk on {COMPANY_PHONE} regarding your amendment request for {code}."
                 )
             self.send_json({"success": True, "decision": "REJECTED"})
+
+    def handle_calculate_extra_stop(self, booking_id, payload):
+        conn = db.get_connection()
+        cursor = conn.cursor()
+        row = cursor.execute("SELECT * FROM bookings WHERE id = ? OR confirmation_code = ?", (booking_id, booking_id)).fetchone()
+        if not row:
+            conn.close()
+            self.send_json({"error": "Booking not found"}, 404)
+            return
+        booking = dict(row)
+        if isinstance(payload, dict):
+            if "stops" in payload:
+                try:
+                    booking["stops"] = json.dumps(journey_stops.validate(payload.get("stops") or []))
+                except ValueError as err:
+                    conn.close()
+                    self.send_json({"error": str(err)}, 400)
+                    return
+            for k in ("pickup_address", "dropoff_address", "vehicle_class"):
+                if payload.get(k):
+                    booking[k] = payload[k]
+            if "fare_amount" in payload and payload.get("fare_amount") not in (None, ""):
+                booking["fare_amount"] = float(payload["fare_amount"])
+        breadcrumbs = [
+            dict(r) for r in cursor.execute(
+                "SELECT latitude, longitude, status, recorded_at FROM job_gps_breadcrumbs WHERE booking_id = ? ORDER BY id ASC",
+                (booking["id"],),
+            ).fetchall()
+        ]
+        conn.close()
+        veh_cfg = VEHICLE_CONFIGS.get(normalize_vehicle_tier(booking.get("vehicle_class")), VEHICLE_CONFIGS["mercedes_s_class"])
+        calc = extra_stops_pricing.evaluate_extra_stop_charge(booking, veh_cfg, breadcrumbs=breadcrumbs)
+        if not calc:
+            self.send_json({"success": True, "detected": False, "calculation": None})
+            return
+        self.send_json({"success": True, "detected": True, "calculation": calc})
+
+    def handle_approve_extra_charge(self, booking_id, payload):
+        decision = str((payload or {}).get("decision") or "APPROVE").upper()
+        conn = db.get_connection()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        row = cursor.execute("SELECT * FROM bookings WHERE id = ? OR confirmation_code = ?", (booking_id, booking_id)).fetchone()
+        if not row:
+            conn.close()
+            self.send_json({"error": "Booking not found"}, 404)
+            return
+        booking = dict(row)
+        real_id = booking["id"]
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        raw_pending = booking.get("pending_extra_charge")
+        pending = {}
+        if raw_pending:
+            try:
+                pending = json.loads(raw_pending) if isinstance(raw_pending, str) else raw_pending
+            except Exception:
+                pending = {}
+
+        if decision in ("DISMISS", "REJECT"):
+            cursor.execute("UPDATE bookings SET pending_extra_charge = NULL, updated_at = ? WHERE id = ?", (now_str, real_id))
+            self.log_booking_action(conn, real_id, booking.get("chauffeur_id"), "EXTRA_STOP_DISMISSED",
+                                    "Dispatch account", "Extra stop surcharge dismissed without adding to invoice.")
+            conn.commit()
+            conn.close()
+            broadcast_event("booking_updated", {"booking_id": real_id})
+            self.send_json({"success": True, "decision": "DISMISSED"})
+            return
+
+        raw_amount = (payload or {}).get("amount")
+        if raw_amount in (None, ""):
+            raw_amount = pending.get("extra_charge_net")
+        if raw_amount in (None, ""):
+            conn.close()
+            self.send_json({"error": "No extra stop charge amount to approve."}, 400)
+            return
+        try:
+            extra_stops_fee = dispatch_invoices.pence(raw_amount) / 100.0
+        except ValueError as err:
+            conn.close()
+            self.send_json({"error": str(err)}, 400)
+            return
+
+        net_fare = float(booking.get("fare_amount") or 0.0)
+        parking_fee = float(booking.get("parking_fee") or 0.0)
+        dropoff_fee = float(booking.get("dropoff_fee") or 0.0)
+        waiting_fee = float(booking.get("waiting_fee") or 0.0)
+        congestion_charge = float(booking.get("congestion_charge") or 0.0)
+        include_vat = bool(float(booking.get("vat_amount") or 0) > 0 or net_fare == 0)
+        taxable = net_fare + parking_fee + dropoff_fee + waiting_fee + extra_stops_fee
+        vat_amount = round(taxable * 0.20, 2) if include_vat else 0.0
+        total_fare = round(taxable + vat_amount + congestion_charge, 2)
+
+        cursor.execute(
+            """UPDATE bookings
+               SET extra_stops_fee = ?, vat_amount = ?, total_fare = ?, pending_extra_charge = NULL, updated_at = ?
+               WHERE id = ?""",
+            (extra_stops_fee, vat_amount, total_fare, now_str, real_id),
+        )
+        stops_desc = ", ".join(pending.get("stops") or journey_stops.load(booking.get("stops"))) or "Extra stop"
+        self.log_booking_action(
+            conn, real_id, booking.get("chauffeur_id"), "EXTRA_STOP_APPROVED", "Dispatch account",
+            f"Approved extra stop charge £{extra_stops_fee:.2f} (+VAT) for {stops_desc}. Updated final total to £{total_fare:.2f} and updated invoice.",
+        )
+
+        updated_booking = dict(cursor.execute("SELECT * FROM bookings WHERE id = ?", (real_id,)).fetchone())
+        grouped = cursor.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id = ?", (real_id,)).fetchone()
+        invoice_id = None
+        if grouped:
+            dispatch_invoices.refresh_corporate_invoice(conn, grouped["invoice_id"])
+            invoice_id = grouped["invoice_id"]
+        else:
+            inv_pair = dispatch_invoices.from_booking(conn, {**updated_booking, "captured_booking_amount": 0}, completed=(updated_booking.get("status") == "COMPLETED"))
+            if inv_pair:
+                invoice_id = inv_pair[0]
+                cursor.execute(
+                    "UPDATE invoices SET delivery = 'draft' WHERE id = ? AND delivery = 'review'",
+                    (invoice_id,),
+                )
+
+        conn.commit()
+        conn.close()
+        broadcast_event("booking_updated", {"booking_id": real_id})
+        self.send_json({
+            "success": True,
+            "decision": "APPROVED",
+            "booking_id": real_id,
+            "extra_stops_fee": extra_stops_fee,
+            "vat_amount": vat_amount,
+            "total_fare": total_fare,
+            "invoice_id": invoice_id,
+            "invoice_number": dispatch_invoices.number(invoice_id) if invoice_id else None,
+        })
 
     def handle_serve_manage_booking_page(self):
         html = """<!DOCTYPE html>
@@ -5991,21 +6429,99 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         self.log_booking_action(conn, booking_id, chauffeur_id, action, actor, log_details,
                                 lat=act_lat, lng=act_lng, pickup_dist_mi=act_pdist, dropoff_dist_mi=act_ddist)
 
+        if chauffeur_id and act_lat is not None and act_lng is not None:
+            try:
+                cursor.execute(
+                    """INSERT INTO job_gps_breadcrumbs (booking_id, chauffeur_id, latitude, longitude, accuracy, heading, status, recorded_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (booking_id, chauffeur_id, act_lat, act_lng, None, None, new_booking_status,
+                     datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                )
+            except Exception:
+                pass
+
+        # Send Chauffeur Arrival Notification email ONLY if ticked/enabled on this booking
+        if action == "ARRIVED" and chauffeur and booking.get("send_arrival_notification", 1):
+            cust_email = str(booking.get("customer_email") or "").strip()
+            if cust_email and "@" in cust_email:
+                arrival_email = build_arrival_email(booking, chauffeur)
+
         invoice = None
+        pending_extra_charge = None
         if action == "COMPLETED":
             final_booking = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
+            if float(final_booking.get("extra_stops_fee") or 0) == 0:
+                try:
+                    breadcrumbs = [
+                        dict(r) for r in cursor.execute(
+                            "SELECT latitude, longitude, status, recorded_at FROM job_gps_breadcrumbs WHERE booking_id = ? ORDER BY id ASC",
+                            (booking_id,),
+                        ).fetchall()
+                    ]
+                    veh_cfg = VEHICLE_CONFIGS.get(normalize_vehicle_tier(final_booking.get("vehicle_class")), VEHICLE_CONFIGS["mercedes_s_class"])
+                    extra_eval = extra_stops_pricing.evaluate_extra_stop_charge(final_booking, veh_cfg, breadcrumbs=breadcrumbs)
+                    if extra_eval and float(extra_eval.get("extra_charge_net") or 0) > 0:
+                        pending_extra_charge = extra_eval
+                        cursor.execute(
+                            "UPDATE bookings SET pending_extra_charge = ?, updated_at = ? WHERE id = ?",
+                            (json.dumps(extra_eval), now_str, booking_id),
+                        )
+                        stop_list_txt = ", ".join(extra_eval.get("stops") or []) or "Extra stop"
+                        self.log_booking_action(
+                            conn, booking_id, chauffeur_id, "EXTRA_STOP_DETECTED", "Dispatch Pricing Engine",
+                            f"Extra stop detected ({stop_list_txt}): +{extra_eval['extra_minutes']:.0f} mins, "
+                            f"+{extra_eval['extra_miles']:.1f} mi -> Suggested extra charge £{extra_eval['extra_charge_net']:.2f} "
+                            f"(proposed total £{extra_eval['proposed_total']:.2f}) awaiting Dispatch approval.",
+                        )
+                except Exception:
+                    pending_extra_charge = None
             if (booking.get("card_auth_code") or "").startswith("pi_") and final_booking["payment_status"] == "PAID" and booking["payment_status"] != "PAID":
                 final_booking["captured_booking_amount"] = cap_res.get("amount_received", 0) / 100
             invoice = dispatch_invoices.from_booking(conn, final_booking, completed=True)
+            if pending_extra_charge and invoice:
+                cursor.execute(
+                    "UPDATE invoices SET delivery = 'review', comments = CASE WHEN comments = '' THEN ? ELSE comments END WHERE id = ? AND delivery = 'draft'",
+                    ("Extra stop charge awaiting Dispatch approval.", invoice[0]),
+                )
 
         conn.commit()
         conn.close()
 
-        result = {"success": True, "action": action, "booking_status": new_booking_status, "details": details}
+        arrival_sent = False
+        if arrival_email:
+            arr_subj, arr_html, arr_text = arrival_email
+            ok_arr, _ = send_tracked_email(
+                booking["customer_email"], arr_subj, arr_html, arr_text,
+                category="ARRIVAL", reference=booking.get("confirmation_code") or "", booking_id=booking_id,
+            )
+            arrival_sent = bool(ok_arr)
+            track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+            with db.get_connection() as aconn:
+                aconn.execute("""
+                    INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
+                    VALUES (?, ?, 'EMAIL', ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    f"CNF-{uuid.uuid4().hex[:10]}", booking_id, booking["customer_email"], arr_subj, arr_text,
+                    "DELIVERED" if ok_arr else "FAILED", now_str,
+                    track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at"),
+                ))
+                aconn.commit()
+
+        result = {"success": True, "action": action, "booking_status": new_booking_status, "details": details, "arrival_email_sent": arrival_sent}
+        if pending_extra_charge:
+            result["pending_extra_charge"] = pending_extra_charge
+            dispatch_push.notify(
+                f"Extra stop detected on {booking.get('confirmation_code')} (+£{pending_extra_charge['extra_charge_net']:.2f}) — approval required"
+            )
+            broadcast_event("extra_stop_pending", {
+                "booking_id": booking_id,
+                "confirmation_code": booking.get("confirmation_code"),
+                "pending_extra_charge": pending_extra_charge,
+            })
         if invoice:
             result["invoice_number"] = dispatch_invoices.number(invoice[0])
             result["invoice_sent"] = False
-        # Customer notifications are limited to booking confirmation, amendments, and chauffeur allocation.
+        # Customer notifications are strictly limited to Booking Confirmation and Chauffeur Arrival Notification (when ticked on the booking).
 
         event_payload = {
             "booking_id": booking_id,
@@ -7312,6 +7828,17 @@ def run_server(port=PORT):
             time.sleep(60)
 
     threading.Thread(target=monitor_pickup_alerts, daemon=True).start()
+
+    def monitor_email_delivery_status():
+        time.sleep(15)
+        while True:
+            try:
+                poll_resend_email_statuses()
+            except Exception as error:
+                print("[Email tracking] " + type(error).__name__, flush=True)
+            time.sleep(60)
+
+    threading.Thread(target=monitor_email_delivery_status, daemon=True).start()
 
     def keep_render_awake():
         """Send periodic external HTTP requests through the public domain so Render's edge proxy never spins down the service."""

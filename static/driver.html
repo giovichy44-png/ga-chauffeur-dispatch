@@ -462,6 +462,9 @@
     .map-picker a { display:block; padding:8px; white-space:nowrap; }
     .pickup-time { display:block; font-size:16px; color:#fff; font-weight:700; margin-bottom:5px; }
     .driver-alert-link { display:block; text-align:left; width:100%; margin-top:6px; }
+    .driver-screen { display:none; flex-direction:column; gap:14px; }
+    .driver-screen.active-screen { display:flex; }
+    #screen-messages .chat-messages { min-height:52vh; max-height:60vh; }
 
   </style>
 </head>
@@ -515,79 +518,89 @@
       <strong id="driver-persistent-heading">Attention required</strong>
       <div id="driver-alert-links"></div>
     </section>
-    <button type="button" class="nav-link" id="chauffeur-phone-push" onclick="enableChauffeurPush(this)">Enable phone notifications</button>
-    <div>
-      <button type="button" class="nav-link" id="driver-location-toggle" aria-pressed="false" onclick="toggleDriverLocation()">Share live location</button>
-      <p id="driver-location-status" role="status" style="margin:4px 0">Enable live location for active trips while this app is open.</p>
+
+    <!-- SCREEN 1: ALLOCATED JOBS SCREEN (SEPARATE FROM MESSAGES) -->
+    <div id="screen-jobs" class="driver-screen active-screen">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+        <button type="button" class="nav-link" id="driver-location-toggle" aria-pressed="false" onclick="toggleDriverLocation()">Share live location</button>
+        <button type="button" class="nav-link" id="chauffeur-phone-push" onclick="enableChauffeurPush(this)">Enable phone notifications</button>
+      </div>
+      <p id="driver-location-status" role="status" style="margin:-6px 0 0;font-size:12px;color:var(--muted);">Enable live location for active trips while this app is open.</p>
+
+      <section id="sec-jobs">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <div class="eyebrow" style="margin:0;">Allocated Dispatch Jobs (<span id="dp-job-count">0</span>)</div>
+          <span style="font-size:11px;color:var(--muted);" id="dp-sync-indicator">Live Sync Active</span>
+        </div>
+        <div id="dp-jobs-list" style="display:flex;flex-direction:column;gap:14px;">
+          <!-- Populated dynamically -->
+        </div>
+      </section>
     </div>
-    <!-- 1. CHAUFFEUR & VERIFIED VEHICLE DETAILS CARD -->
-    <section class="card" id="sec-profile">
-      <div class="profile-banner">
-        <div>
-          <div class="driver-name" id="dp-name">—</div>
-          <div class="vehicle-pill">
-            <span id="dp-vehicle">—</span>
-            <span class="plate-badge" id="dp-plate">—</span>
+
+    <!-- SCREEN 2: MESSAGES SCREEN (SEPARATE FROM JOBS) -->
+    <div id="screen-messages" class="driver-screen">
+      <section class="card" id="sec-chat">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+          <div>
+            <button type="button" class="nav-link" onclick="switchDriverScreen('jobs')" style="margin-bottom:6px;display:inline-block;">← Back to Jobs</button>
+            <div class="eyebrow" style="margin:0;">Direct Dispatch Comms</div>
+            <h3 style="font-size:16px;color:#fff;">💬 Messages</h3>
+          </div>
+          <a href="tel:+447886622082" style="background:rgba(201,184,148,0.15);border:1px solid var(--gold);color:var(--gold);text-decoration:none;padding:6px 10px;border-radius:6px;font-size:11.5px;font-weight:700;white-space:nowrap;">
+            📞 Call Control
+          </a>
+        </div>
+
+        <div class="chat-messages" id="dp-chat-box">
+          <div style="text-align:center;color:var(--muted);font-size:12px;margin:auto;">No messages yet. Tap a quick message or type below to alert Dispatch immediately.</div>
+        </div>
+
+        <div class="quick-msg-bar">
+          <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Arrived at pickup location.')">📍 At Pickup</button>
+          <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Passenger on board (POB), departing now.')">🟢 POB Departing</button>
+          <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Heavy traffic en route — keeping passenger updated.')">🚦 Heavy Traffic</button>
+          <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Waiting at terminal arrivals meeting point.')">✈️ At Terminal</button>
+          <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Passenger dropped off safely. Ready for next job.')">🏁 Dropped Off</button>
+        </div>
+
+        <form class="chat-input-row" onsubmit="submitDriverMessage(event)">
+          <input type="text" id="dp-msg-input" placeholder="Message Dispatch immediately..." autocomplete="off">
+          <button type="submit" class="btn-send">Send ↗</button>
+        </form>
+      </section>
+    </div>
+
+    <!-- SCREEN 3: MY DETAILS SCREEN -->
+    <div id="screen-profile" class="driver-screen">
+      <section class="card" id="sec-profile">
+        <div class="eyebrow">Chauffeur &amp; Vehicle Profile</div>
+        <div class="profile-banner">
+          <div>
+            <div class="driver-name" id="dp-name">—</div>
+            <div class="vehicle-pill">
+              <span id="dp-vehicle">—</span>
+              <span class="plate-badge" id="dp-plate">—</span>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
-
-    <!-- 2. ALLOCATED LIVE JOBS SECTION -->
-    <section id="sec-jobs">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div class="eyebrow" style="margin:0;">Allocated Dispatch Jobs (<span id="dp-job-count">0</span>)</div>
-        <span style="font-size:11px;color:var(--muted);" id="dp-sync-indicator">Live Sync Active</span>
-      </div>
-      <div id="dp-jobs-list" style="display:flex;flex-direction:column;gap:14px;">
-        <!-- Populated dynamically -->
-      </div>
-    </section>
-
-    <!-- 3. INSTANT MESSAGE DISPATCH SECTION -->
-    <section class="card" id="sec-chat">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div>
-          <div class="eyebrow" style="margin:0;">Direct Dispatch Comms</div>
-          <h3 style="font-size:15px;color:#fff;">💬 Message Dispatch Control</h3>
-        </div>
-        <a href="tel:+447886622082" style="background:rgba(201,184,148,0.15);border:1px solid var(--gold);color:var(--gold);text-decoration:none;padding:6px 10px;border-radius:6px;font-size:11.5px;font-weight:700;">
-          📞 Call Control
-        </a>
-      </div>
-
-      <div class="chat-messages" id="dp-chat-box">
-        <div style="text-align:center;color:var(--muted);font-size:12px;margin:auto;">No messages yet. Tap a quick message or type below to alert Dispatch immediately.</div>
-      </div>
-
-      <div class="quick-msg-bar">
-        <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Arrived at pickup location.')">📍 At Pickup</button>
-        <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Passenger on board (POB), departing now.')">🟢 POB Departing</button>
-        <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Heavy traffic en route — keeping passenger updated.')">🚦 Heavy Traffic</button>
-        <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Waiting at terminal arrivals meeting point.')">✈️ At Terminal</button>
-        <button type="button" class="quick-chip" onclick="sendQuickDriverMessage('Passenger dropped off safely. Ready for next job.')">🏁 Dropped Off</button>
-      </div>
-
-      <form class="chat-input-row" onsubmit="submitDriverMessage(event)">
-        <input type="text" id="dp-msg-input" placeholder="Message Dispatch immediately..." autocomplete="off">
-        <button type="submit" class="btn-send">Send ↗</button>
-      </form>
-    </section>
+      </section>
+    </div>
 
   </main>
 
   <nav class="driver-nav" id="driver-bottom-nav" style="display:none;">
-    <button type="button" class="d-tab active" onclick="scrollToSection('sec-jobs', this)">
+    <button type="button" class="d-tab active" id="driver-jobs-tab" onclick="switchDriverScreen('jobs')">
       <span style="font-size:18px;">🚘</span>
       <span>My Jobs</span>
       <span class="d-badge" id="nav-job-badge" style="display:none;">0</span>
     </button>
     <button type="button" class="d-tab" id="driver-chat-tab" onclick="openDispatchMessages()">
       <span style="font-size:18px;">💬</span>
-      <span>Message Dispatch</span>
+      <span>Messages</span>
       <span class="d-badge" id="nav-msg-badge" style="display:none;">0</span>
     </button>
-    <button type="button" class="d-tab" onclick="scrollToSection('sec-profile', this)">
+    <button type="button" class="d-tab" id="driver-profile-tab" onclick="switchDriverScreen('profile')">
       <span style="font-size:18px;">🪪</span>
       <span>My Details</span>
     </button>
@@ -657,11 +670,27 @@
         .replace(/'/g, '&#39;');
     }
 
-    function scrollToSection(id, btn) {
+    function switchDriverScreen(screen) {
+      const target = ['jobs', 'messages', 'profile'].includes(screen) ? screen : 'jobs';
+      DriverApp.activeScreen = target;
+      document.querySelectorAll('.driver-screen').forEach(el => {
+        el.classList.toggle('active-screen', el.id === 'screen-' + target);
+      });
+      const tabMap = { jobs: 'driver-jobs-tab', messages: 'driver-chat-tab', profile: 'driver-profile-tab' };
       document.querySelectorAll('.d-tab').forEach(b => b.classList.remove('active'));
-      if (btn) btn.classList.add('active');
-      const el = document.getElementById(id);
-      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const activeBtn = document.getElementById(tabMap[target]);
+      if (activeBtn) activeBtn.classList.add('active');
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      if (target === 'messages') {
+        const box = document.getElementById('dp-chat-box');
+        if (box) box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    function scrollToSection(id, btn) {
+      if (id === 'sec-chat') switchDriverScreen('messages');
+      else if (id === 'sec-profile') switchDriverScreen('profile');
+      else switchDriverScreen('jobs');
     }
 
     (function initDriverApp() {
@@ -937,6 +966,7 @@
             String(alert.details || '').startsWith('Updated ') && alert.details.length <= 100 ?
               alert.details : 'Booking details changed';
           addLink([alert.confirmation_code, change].filter(Boolean).join(' · '), () => {
+            switchDriverScreen('jobs');
             const card = document.getElementById('driver-job-' + alert.booking_id);
             if (!card && alert.action !== 'CHAUFFEUR_REMOVED') return;
             card?.focus({preventScroll:true});
@@ -944,6 +974,12 @@
             acknowledgeDriverAlerts([alert.key]);
           });
         }
+      }
+      const unreadMsgCount = alerts.filter(alert => alert.key.startsWith('message:')).length;
+      const msgBadge = document.getElementById('nav-msg-badge');
+      if (msgBadge) {
+        msgBadge.style.display = unreadMsgCount > 0 ? 'inline-block' : 'none';
+        msgBadge.textContent = String(unreadMsgCount);
       }
       if (!banner.hidden && DriverApp.alertTimer === null) {
         playDriverChime();
@@ -955,7 +991,7 @@
     }
 
     function openDispatchMessages() {
-      scrollToSection('sec-chat', document.getElementById('driver-chat-tab'));
+      switchDriverScreen('messages');
       const keys = DriverApp.pendingAlerts.filter(alert =>
         DriverApp.messages.some(message => alert.key === 'message:' + message.id)).map(alert => alert.key);
       if (keys.length) acknowledgeDriverAlerts(keys);

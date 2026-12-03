@@ -214,7 +214,10 @@ def init_db():
         ("waiting_fee", "REAL NOT NULL DEFAULT 0"),
         ("extra_stops_fee", "REAL NOT NULL DEFAULT 0"),
         ("status_before_delete", "TEXT"),
-        ("stops", "TEXT NOT NULL DEFAULT '[]'")
+        ("stops", "TEXT NOT NULL DEFAULT '[]'"),
+        ("send_booking_confirmation", "INTEGER NOT NULL DEFAULT 1"),
+        ("send_arrival_notification", "INTEGER NOT NULL DEFAULT 1"),
+        ("pending_extra_charge", "TEXT")
     ]
     for col_name, col_def in cols_to_add:
         if col_name not in existing_cols:
@@ -285,6 +288,56 @@ def init_db():
         sent_at TEXT NOT NULL
     )
     """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS email_tracking (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tracking_token TEXT UNIQUE NOT NULL,
+        resend_email_id TEXT,
+        category TEXT NOT NULL DEFAULT 'CONFIRMATION',
+        reference TEXT NOT NULL DEFAULT '',
+        booking_id TEXT,
+        invoice_id INTEGER,
+        recipient TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        delivery_status TEXT NOT NULL DEFAULT 'SENT',
+        sent_at TEXT NOT NULL,
+        delivered_at TEXT,
+        opened_at TEXT,
+        open_count INTEGER NOT NULL DEFAULT 0,
+        last_event_at TEXT
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_tracking_resend ON email_tracking (resend_email_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_tracking_booking ON email_tracking (booking_id)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_email_tracking_invoice ON email_tracking (invoice_id)")
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS job_gps_breadcrumbs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        booking_id TEXT NOT NULL,
+        chauffeur_id TEXT NOT NULL,
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        accuracy REAL,
+        heading REAL,
+        status TEXT,
+        recorded_at TEXT NOT NULL
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_job_gps_booking ON job_gps_breadcrumbs (booking_id, id)")
+
+    for tbl_name in ("confirmations", "sent_emails"):
+        t_cols = {row["name"] for row in cursor.execute(f"PRAGMA table_info({tbl_name})")}
+        for cname, ctype in (
+            ("tracking_token", "TEXT"),
+            ("resend_email_id", "TEXT"),
+            ("delivered_at", "TEXT"),
+            ("opened_at", "TEXT"),
+            ("open_count", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if cname not in t_cols:
+                cursor.execute(f"ALTER TABLE {tbl_name} ADD COLUMN {cname} {ctype}")
 
     # Action Logs Table
     cursor.execute("""

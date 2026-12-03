@@ -7,7 +7,19 @@ const currency = new Intl.NumberFormat('en-GB', {style:'currency', currency:'GBP
 const money = pence => currency.format((Number(pence) || 0) / 100);
 const code = id => 'GA-INV-' + String(id).padStart(5, '0');
 const statuses = {draft:'Draft', review:'Review charges', queued:'Ready to send', sending:'Check delivery', sent:'Sent', failed:'Email failed'};
-const statusOf = invoice => invoice.paid ? 'Paid' : (statuses[invoice.delivery] || invoice.delivery || 'Draft');
+const statusOf = invoice => {
+  if (invoice.paid) return 'Paid';
+  if (invoice.delivery === 'sent') {
+    if (invoice.email_opened_at || invoice.email_delivery_status === 'OPENED') {
+      const cnt = Number(invoice.email_open_count || 1);
+      return cnt > 1 ? `Opened (${cnt}×)` : 'Opened';
+    }
+    if (invoice.email_delivered_at || invoice.email_delivery_status === 'DELIVERED') {
+      return 'Delivered';
+    }
+  }
+  return statuses[invoice.delivery] || invoice.delivery || 'Draft';
+};
 const yearOfInvoice = invoice => {
   const src = invoice.paid_at || invoice.issued || invoice.due || invoice.created_at || '';
   const m = String(src).match(/(\d{4})/);

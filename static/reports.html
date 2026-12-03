@@ -37,7 +37,7 @@
   .danger-btn{background:#991b1b;border-color:#991b1b;color:#fff}
   @media print{header,.rep-tabs,.rep-controls,.no-print{display:none!important}body{background:#fff}main{max-width:100%;padding:0}}
 </style>
-<script defer src="/reports.js?v=1"></script>
+<script defer src="/reports.js?v=2"></script>
 </head>
 <body>
 <header>
@@ -135,7 +135,7 @@
           <p id="jd-sub" style="margin:4px 0 0;color:#52645a;"></p>
         </div>
         <div class="actions no-print" style="margin:0;">
-          <button type="button" class="secondary" onclick="window.print()">Print / Save Map Snapshot</button>
+          <button type="button" id="btn-save-map-snapshot">Save Map Snapshot PDF</button>
           <button type="button" class="secondary" id="btn-close-job-detail">Close</button>
         </div>
       </div>

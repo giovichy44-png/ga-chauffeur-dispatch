@@ -789,10 +789,10 @@ class DispatchBookingChanges(unittest.TestCase):
                     self.assertEqual(len(detail["actions"]), 1)
                     self.assertAlmostEqual(detail["actions"][0]["pickup_dist_mi"], 5.6)
 
-                    # Delay detection (> 1 min late)
+                    # Pickup delay alerts (> 1 min late) have been removed per user request
                     live = server.compute_live_locations(conn, now_london=datetime.now())
                     ch_live = next(r for r in live if r["id"] == "CH-DELAY")
-                    self.assertGreater(ch_live["delay_minutes"], 1.0)
+                    self.assertEqual(ch_live["delay_minutes"], 0)
                     self.assertGreater(ch_live["distance_to_pickup_mi"], 5.0)
 
                     # Soft-delete idle chauffeur vs active chauffeur
@@ -806,3 +806,145 @@ class DispatchBookingChanges(unittest.TestCase):
                     active_ids = [r["id"] for r in conn.execute("SELECT id FROM chauffeurs WHERE archived_at IS NULL").fetchall()]
                     self.assertNotIn("CH-IDLE", active_ids)
                     self.assertIn("CH-DELAY", active_ids)
+
+    def test_extra_stop_detection_approval_email_tracking_and_gps_pdf(self):
+        import json
+        import dispatch_reports
+        with tempfile.TemporaryDirectory() as tmp:
+            db_file = os.path.join(tmp, "dispatch.db")
+            with patch.object(db, "DB_FILE", db_file):
+                db.init_db()
+                db.seed_data()
+                sent_calls = []
+
+                def fake_send(to_email, subject, html_content, text_content="", reply_to=None, *, pdf_attachment=None, bcc=None):
+                    sent_calls.append({"to": to_email, "subject": subject, "html": html_content})
+                    server._EMAIL_TRACK_TLS.last_resend_id = f"re_test_{len(sent_calls)}"
+                    return True, "Delivered via Resend API"
+
+                handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_live_action"))
+
+                def make_handler():
+                    h = handler_cls.__new__(handler_cls)
+                    h.headers = {}
+                    h.client_address = ("127.0.0.1", 0)
+                    h.send_json = Mock()
+                    return h
+
+                with patch.object(server, "send_smtp_email", side_effect=fake_send), \
+                     patch.object(server, "check_auth", return_value=True), \
+                     patch.object(server, "is_admin_request", return_value=True), \
+                     patch.object(server, "broadcast_event"):
+
+                    # 1. Create booking: London City Airport -> Bloomsbury Hotel + extra stop 28 Dunstan Road NW11
+                    with db.get_connection() as conn:
+                        conn.execute(
+                            """INSERT INTO bookings (
+                                id, confirmation_code, customer_name, customer_phone, customer_email,
+                                service_type, pickup_address, pickup_lat, pickup_lng,
+                                dropoff_address, dropoff_lat, dropoff_lng, pickup_datetime,
+                                vehicle_class, fare_amount, parking_fee, congestion_charge, vat_amount, total_fare,
+                                status, stops, send_booking_confirmation, send_arrival_notification, created_at, updated_at
+                            ) VALUES (
+                                'BK-EXTRA1', 'GA-EXT01', 'Test Client', '+447700900001', 'client@example.invalid',
+                                'Airport arrival', 'London City Airport, London E16 2PX', 51.5048, 0.0495,
+                                'The Bloomsbury Hotel, 16-22 Great Russell St, London WC1B 3NN', 51.5171, -0.1292, '2026-12-04 10:00',
+                                'mercedes_s_class', 165.0, 15.0, 18.0, 36.0, 234.0,
+                                'CONFIRMED', ?, 1, 1, '2026-12-03 10:00:00', '2026-12-03 10:00:00'
+                            )""",
+                            (json.dumps(["28 Dunstan Road, London NW11"]),),
+                        )
+                        conn.commit()
+
+                    # 2. Allocating chauffeur should NOT send a booker email
+                    h_alloc = make_handler()
+                    h_alloc.handle_allocate_chauffeur("BK-EXTRA1", {"chauffeur_id": "GA-CHF-01"})
+                    self.assertTrue(h_alloc.send_json.call_args.args[0].get("success"))
+                    self.assertEqual(len(sent_calls), 0, "Allocation must not email the booker")
+
+                    # 3. ARRIVED should send arrival notification email when send_arrival_notification=1
+                    h_arr = make_handler()
+                    h_arr.handle_live_action("BK-EXTRA1", {"action": "ARRIVED"})
+                    arr_body = h_arr.send_json.call_args.args[0]
+                    self.assertTrue(arr_body.get("arrival_email_sent"))
+                    self.assertEqual(len(sent_calls), 1)
+                    self.assertIn("arrived", sent_calls[0]["subject"].lower())
+                    self.assertIn("/api/email-track/", sent_calls[0]["html"])
+
+                    # 4. Verify open tracking pixel & Resend delivery event
+                    with db.get_connection() as conn:
+                        tr = conn.execute("SELECT * FROM email_tracking ORDER BY id DESC LIMIT 1").fetchone()
+                        self.assertIsNotNone(tr)
+                        token = tr["tracking_token"]
+                        rid = tr["resend_email_id"]
+
+                    ev_del = server.record_email_tracking_event("email.delivered", resend_email_id=rid, notify=False)
+                    self.assertEqual(ev_del["delivery_status"], "DELIVERED")
+                    ev_open = server.record_email_tracking_event("opened", tracking_token=token, notify=False)
+                    self.assertEqual(ev_open["delivery_status"], "OPENED")
+                    self.assertEqual(ev_open["open_count"], 1)
+
+                    # 5. Record GPS breadcrumbs and complete job -> extra stop detected awaiting approval
+                    with db.get_connection() as conn:
+                        for lat, lng, ts in (
+                            (51.5048, 0.0495, "2026-12-04T10:05:00+00:00"),
+                            (51.5400, -0.0800, "2026-12-04T10:30:00+00:00"),
+                            (51.5724, -0.2007, "2026-12-04T10:55:00+00:00"),
+                            (51.5171, -0.1292, "2026-12-04T11:25:00+00:00"),
+                        ):
+                            conn.execute(
+                                "INSERT INTO job_gps_breadcrumbs (booking_id, chauffeur_id, latitude, longitude, status, recorded_at) VALUES ('BK-EXTRA1', 'GA-CHF-01', ?, ?, 'ON_BOARD', ?)",
+                                (lat, lng, ts),
+                            )
+                        conn.commit()
+
+                    h_done = make_handler()
+                    h_done.handle_live_action("BK-EXTRA1", {"action": "COMPLETED"})
+                    done_body = h_done.send_json.call_args.args[0]
+                    pending_extra = done_body.get("pending_extra_charge")
+                    self.assertIsNotNone(pending_extra)
+                    self.assertGreater(pending_extra["extra_miles"], 5.0)
+                    self.assertGreater(pending_extra["extra_minutes"], 15.0)
+                    self.assertGreater(pending_extra["extra_charge_net"], 25.0)
+
+                    # 6. Approve extra stop charge -> adds to booking & invoice
+                    h_app = make_handler()
+                    h_app.handle_approve_extra_charge("BK-EXTRA1", {"decision": "APPROVE"})
+                    app_body = h_app.send_json.call_args.args[0]
+                    self.assertTrue(app_body.get("success"))
+                    self.assertAlmostEqual(app_body["extra_stops_fee"], pending_extra["extra_charge_net"], places=2)
+                    self.assertGreater(app_body["total_fare"], 234.0)
+                    with db.get_connection() as conn:
+                        inv = conn.execute("SELECT * FROM invoices WHERE booking_id='BK-EXTRA1'").fetchone()
+                        self.assertIsNotNone(inv)
+                        self.assertIn("Extra stops", inv["items"])
+
+                        # 7. Verify GPS track in job_audit_detail and PDF snapshot generation
+                        detail = dispatch_reports.job_audit_detail(conn, "BK-EXTRA1")
+                        self.assertEqual(len(detail["gps_track"]), 4)
+                        snap_pdf = dispatch_reports.build_job_snapshot_pdf(detail)
+                        self.assertTrue(snap_pdf.startswith(b"%PDF-"))
+
+                    # 8. Verify arrival notification is skipped when unticked (send_arrival_notification=0)
+                    with db.get_connection() as conn:
+                        conn.execute(
+                            """INSERT INTO bookings (
+                                id, confirmation_code, customer_name, customer_phone, customer_email,
+                                service_type, pickup_address, pickup_lat, pickup_lng,
+                                dropoff_address, dropoff_lat, dropoff_lng, pickup_datetime,
+                                vehicle_class, fare_amount, vat_amount, total_fare,
+                                status, chauffeur_id, send_booking_confirmation, send_arrival_notification, created_at, updated_at
+                            ) VALUES (
+                                'BK-NOARR', 'GA-NOARR', 'Quiet Client', '+447700900002', 'quiet@example.invalid',
+                                'Point-to-point transfer', 'Mayfair, London', 51.5095, -0.1476,
+                                'Canary Wharf, London', 51.5054, -0.0235, '2026-12-04 14:00',
+                                'mercedes_s_class', 170.0, 34.0, 204.0,
+                                'EN_ROUTE', 'GA-CHF-02', 0, 0, '2026-12-03 10:00:00', '2026-12-03 10:00:00'
+                            )"""
+                        )
+                        conn.commit()
+                    sent_before = len(sent_calls)
+                    h_quiet = make_handler()
+                    h_quiet.handle_live_action("BK-NOARR", {"action": "ARRIVED"})
+                    self.assertFalse(h_quiet.send_json.call_args.args[0].get("arrival_email_sent"))
+                    self.assertEqual(len(sent_calls), sent_before)

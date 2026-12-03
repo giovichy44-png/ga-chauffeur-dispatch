@@ -16,7 +16,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Manrope:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
-  <link rel="stylesheet" href="style.css?v=dispatch-duration">
+  <link rel="stylesheet" href="style.css?v=dispatch-20261203">
   <link rel="apple-touch-icon" sizes="180x180" href="/chauffeur-touch-v2.png">
   <link rel="icon" type="image/png" href="/chauffeur-touch-v2.png">
 <style>
@@ -47,17 +47,13 @@
   .excel-thin-row.live-highlighted td{background:rgba(201,184,148,.22)!important;border-top:2px solid #d4b87c!important;border-bottom:2px solid #d4b87c!important;box-shadow:inset 0 0 18px rgba(201,184,148,.16)}
   .live-map-chip-btn{display:inline-flex;align-items:center;gap:4px;margin-left:6px;padding:2px 7px;border-radius:999px;border:1px solid rgba(201,184,148,.65);background:#17211c;color:#e6d5af;font-size:10.5px;font-weight:700;cursor:pointer;vertical-align:middle}
   .live-map-chip-btn:hover{background:#c9b894;color:#121715}
-  #dispatch-delay-alert-banner{
-    margin:10px auto;max-width:1460px;padding:12px 16px;border-radius:10px;
-    background:linear-gradient(135deg,#3b1515 0%,#522014 100%);
-    border:1.5px solid #f59e0b;color:#fff7e6;
-    display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
-    box-shadow:0 8px 26px rgba(245,158,11,.24);
-    animation:gaDelayPulse 1.6s ease-in-out infinite;
-  }
-  @keyframes gaDelayPulse{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,.45)}50%{box-shadow:0 0 0 8px rgba(245,158,11,0)}}
-  .delay-alert-list{display:flex;flex-direction:column;gap:6px;flex:1;min-width:260px}
-  .delay-alert-item{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:6px 10px;border-radius:8px;background:rgba(0,0,0,.22)}
+  .clash-badge{display:inline-flex;align-items:center;gap:4px;margin-left:5px;padding:2px 6px;border-radius:4px;background:#dc2626;color:#fff;font-size:10px;font-weight:800;letter-spacing:.03em;vertical-align:middle;box-shadow:0 0 10px rgba(239,68,68,.45)}
+  .extra-stop-badge{display:inline-flex;align-items:center;gap:3px;margin-left:5px;padding:1px 6px;border-radius:4px;background:#0ea5e9;color:#082f49;font-size:9.5px;font-weight:800;vertical-align:middle}
+  .email-status-pill{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap}
+  .email-status-opened{background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(16,185,129,.5)}
+  .email-status-delivered{background:rgba(56,189,248,.16);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
+  .email-status-sent{background:rgba(245,158,11,.16);color:#fcd34d;border:1px solid rgba(245,158,11,.4)}
+  .email-status-failed{background:rgba(239,68,68,.18);color:#fca5a5;border:1px solid rgba(239,68,68,.5)}
   @media(max-width:600px){
     #modal-edit-booking .modal-box{width:100%;max-width:none!important;margin:0}
     .edit-booking-fields{grid-template-columns:minmax(0,1fr)}
@@ -136,17 +132,6 @@
     <button type="button" class="btn btn-gold" id="dispatch-alert-customers" onclick="openUnreadCustomerMessage()">New message from the customer</button>
   </section>
 
-  <!-- RINGING PICKUP DELAY ALERT (> 1 MIN LATE WHILE EN ROUTE) -->
-  <section id="dispatch-delay-alert-banner" hidden aria-live="assertive" aria-label="Chauffeur pickup delay alerts">
-    <div style="display:flex;align-items:center;gap:10px;">
-      <span style="font-size:22px;">⏱️🚨</span>
-      <div>
-        <strong style="color:#fbbf24;font-size:13.5px;letter-spacing:.02em;">CHAUFFEUR PICKUP DELAY ALERT (&gt; 1 MIN LATE)</strong>
-        <div style="font-size:11.5px;color:#f5dfc0;">Click a delayed chauffeur below to inspect their live position, distance, and ETA on the map.</div>
-      </div>
-    </div>
-    <div id="dispatch-delay-alert-list" class="delay-alert-list"></div>
-  </section>
   <!-- Clean Tab Navigation (No Vehicles Clutter on Main Page) -->
   <nav class="simple-tabs-nav">
     <div class="tabs-container">
@@ -211,6 +196,7 @@
             <button class="pill-btn" data-filter="ALLOCATED">Allocated</button>
             <button class="pill-btn" data-filter="PENDING">Unallocated (<span id="count-unallocated">0</span>)</button>
             <button class="pill-btn" data-filter="URGENT" style="border-color: rgba(245,158,11,0.45); color: #fbbf24;">⚠️ Allocation due (<span id="count-urgent">0</span>)</button>
+            <button class="pill-btn" data-filter="CLASH" id="btn-filter-clash" style="border-color: rgba(239,68,68,0.65); color: #fca5a5;">⚡ Clashing (<span id="count-clashes">0</span>)</button>
             <button class="pill-btn" data-filter="COMPLETED">📜 History Jobs (<span id="count-history">0</span>)</button>
             <button class="pill-btn" data-filter="DELETED">Deleted jobs</button>
           </div>
@@ -497,7 +483,17 @@
               <input id="f-corporate-invoice-name" maxlength="120" placeholder="e.g. Kengo" autocomplete="off">
               <small>Adds the job to the matching corporate draft for the pickup month.</small>
             </div>
-            <label><input type="checkbox" id="f-send-confirmation"> Email booking confirmation</label>
+            <div style="background: rgba(201, 184, 148, 0.08); border: 1px solid rgba(201, 184, 148, 0.35); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;">
+              <div style="font-size: 11px; color: var(--gold); text-transform: uppercase; font-weight: 700; letter-spacing: .06em;">Client Notifications (Tick what to send)</div>
+              <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+                <input type="checkbox" id="f-send-confirmation" style="width: 16px; height: 16px; accent-color: #c9b894;">
+                <span><strong>Send booking confirmation email</strong> to client</span>
+              </label>
+              <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+                <input type="checkbox" id="f-send-arrival-notification" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
+                <span><strong>Send chauffeur arrival notification</strong> to client when chauffeur arrives</span>
+              </label>
+            </div>
             <label><input type="checkbox" id="f-open-invoice-after"> Open draft invoice after creating (to edit client &amp; details)</label>
             <button type="submit" class="btn btn-gold btn-block" id="btn-submit-booking">
               Create booking ↗
@@ -553,6 +549,7 @@
               <button type="button" class="pill-btn active" data-outbox-filter="ALL" onclick="setOutboxFilter('ALL', this)">All Sent</button>
               <button type="button" class="pill-btn" data-outbox-filter="INVOICE" onclick="setOutboxFilter('INVOICE', this)">Invoices</button>
               <button type="button" class="pill-btn" data-outbox-filter="CONFIRMATION" onclick="setOutboxFilter('CONFIRMATION', this)">Confirmations</button>
+              <button type="button" class="pill-btn" data-outbox-filter="ARRIVAL" onclick="setOutboxFilter('ARRIVAL', this)">Arrival Alerts</button>
               <input type="search" id="outbox-search" placeholder="Filter by email, ref, or subject…" oninput="renderOutboxTable()" style="padding:6px 10px; font-size:12px; min-width:210px;">
             </div>
           </div>
@@ -775,12 +772,27 @@
         </div>
         <div class="edit-booking-fields">
           <label for="eb-waiting">Waiting charge (£, before VAT)<input id="eb-waiting" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
-          <label for="eb-extra-stops">Extra stops charge (£, before VAT)<input id="eb-extra-stops" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
+          <div>
+            <label for="eb-extra-stops">Extra stops charge (£, before VAT)<input id="eb-extra-stops" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
+            <button type="button" class="btn btn-secondary" style="margin-top:6px;font-size:11px;padding:5px 9px;border-color:#38bdf8;color:#7dd3fc;" onclick="calculateEditBookingExtraStop()">⚡ Calculate Extra Stop Time &amp; Mileage</button>
+          </div>
         </div>
+        <div id="eb-extra-stop-preview" style="display:none;background:rgba(14,165,233,0.12);border:1px solid rgba(56,189,248,0.45);border-radius:6px;padding:8px 10px;font-size:12px;color:#e0f2fe;"></div>
         <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
           <input type="checkbox" id="eb-include-vat" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
           <span><strong>Include VAT (20%)</strong> on booking &amp; invoice</span>
         </label>
+        <div style="background: rgba(201, 184, 148, 0.08); border: 1px solid rgba(201, 184, 148, 0.35); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;">
+          <div style="font-size: 11px; color: var(--gold); text-transform: uppercase; font-weight: 700;">Client Notification Preferences</div>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+            <input type="checkbox" id="eb-send-confirmation" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
+            <span><strong>Send booking confirmation email</strong> to client</span>
+          </label>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+            <input type="checkbox" id="eb-send-arrival-notification" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
+            <span><strong>Send chauffeur arrival notification</strong> to client on arrival</span>
+          </label>
+        </div>
         <div>
           <label style="font-size: 11px; color: var(--gold); text-transform: uppercase;">Special Requests / Notes</label>
           <input type="text" id="eb-notes" style="width: 100%; background: #0d1210; border: 1px solid var(--border); color: #fff; padding: 8px 10px; border-radius: 4px; font-size: 13px; margin-top: 3px;">
@@ -1022,6 +1034,6 @@
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
-  <script src="app.js?v=dispatch-20261202c"></script>
+  <script src="app.js?v=dispatch-20261203"></script>
 </body>
 </html>

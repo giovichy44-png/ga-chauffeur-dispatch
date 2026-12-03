@@ -10,48 +10,185 @@
     ['de', 'Deutsch'],
     ['zh', '中文']
   ];
-  const KEYS = ['home', 'book', 'fleet', 'pricing', 'enquire', 'heroTitle', 'heroBtn', 'bookTitle', 'pickup', 'destination', 'vehicleTitle'];
-  const DICT = {
-    en: ['Chauffeur Services', 'Booking', 'Our Fleet', 'Pricing', 'Enquire', 'An exceptional journey.<br><em>From the first moment.</em>', 'Book your chauffeur now', 'Book your chauffeur', 'Pickup Location *', 'Drop-off Destination *', '2. Choose Your Vehicle'],
-    ka: ['მძღოლის მომსახურება', 'დაჯავშნა', 'ჩვენი ავტოპარკი', 'ფასები', 'მოთხოვნა', 'გამორჩეული მგზავრობა.<br><em>პირველივე წამიდან.</em>', 'დაჯავშნეთ მძღოლი', 'დაჯავშნეთ მძღოლი', 'აყვანის მისამართი *', 'დანიშნულების მისამართი *', '2. აირჩიეთ ავტომობილი'],
-    ru: ['Услуги шофёра', 'Бронирование', 'Наш автопарк', 'Тарифы', 'Запрос', 'Исключительная поездка.<br><em>С первой минуты.</em>', 'Заказать шофёра', 'Заказать шофёра', 'Адрес подачи *', 'Адрес назначения *', '2. Выберите автомобиль'],
-    fr: ['Service de chauffeur', 'Réservation', 'Notre flotte', 'Tarifs', 'Demande', 'Un voyage d’exception.<br><em>Dès le premier instant.</em>', 'Réservez votre chauffeur', 'Réservez votre chauffeur', 'Adresse de prise en charge *', 'Adresse de destination *', '2. Choisissez votre véhicule'],
-    it: ['Servizio chauffeur', 'Prenotazione', 'La nostra flotta', 'Tariffe', 'Contatti', 'Un viaggio straordinario.<br><em>Fin dal primo istante.</em>', 'Prenota il tuo chauffeur', 'Prenota il tuo chauffeur', 'Indirizzo di partenza *', 'Indirizzo di destinazione *', '2. Scegli il tuo veicolo'],
-    es: ['Servicio de chófer', 'Reservas', 'Nuestra flota', 'Tarifas', 'Consultar', 'Un viaje excepcional.<br><em>Desde el primer momento.</em>', 'Reserva tu chófer', 'Reserva tu chófer', 'Dirección de recogida *', 'Dirección de destino *', '2. Elige tu vehículo'],
-    de: ['Chauffeurservice', 'Buchung', 'Unsere Flotte', 'Preise', 'Anfrage', 'Eine außergewöhnliche Fahrt.<br><em>Vom ersten Moment an.</em>', 'Chauffeur jetzt buchen', 'Chauffeur buchen', 'Abholadresse *', 'Zieladresse *', '2. Fahrzeug wählen'],
-    zh: ['专属司机服务', '在线预订', '车队介绍', '价格', '咨询', '非凡旅程，<br><em>始于第一刻。</em>', '立即预订专属司机', '预订专属司机', '上车地址 *', '目的地地址 *', '2. 选择车辆'],
-    ja: ['ショーファーサービス', 'ご予約', '車両一覧', '料金', 'お問い合わせ', '最初の瞬間から、<br><em>格別な移動体験を。</em>', '今すぐ予約する', '専属ドライバーを予約', 'お迎え先の住所 *', '目的地の住所 *', '2. 車両を選択']
-  };
+  const VALID_CODES = new Set(LANGS.map(([code]) => code));
+  const CACHE = { en: {} };
+  const TEXT_ORIGINALS = new WeakMap();
+  const ATTR_ORIGINALS = new WeakMap();
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'CODE', 'PRE', 'TEXTAREA']);
+  let currentLang = 'en';
+  let currentDict = null;
+  let observer = null;
+  let applying = false;
+  let origTitle = '';
 
-  function applyLang(lang) {
-    const code = DICT[lang] ? lang : 'en';
-    document.documentElement.lang = code;
-    try { localStorage.setItem('ga_site_lang', code); } catch (_) {}
-    const row = DICT[code];
-    document.querySelectorAll('[data-i18n]').forEach(el => {
-      const idx = KEYS.indexOf(el.getAttribute('data-i18n'));
-      if (idx >= 0) el.innerHTML = row[idx];
-    });
-    const nav = document.querySelector('header .nav');
-    if (nav) {
-      const map = { '/': 0, '/book/': 1, '/our-fleet/': 2, '/pricing/': 3, '/enquire/': 4 };
-      nav.querySelectorAll('a').forEach(a => {
-        const idx = map[a.getAttribute('href')];
-        if (idx !== undefined) a.textContent = row[idx];
-      });
+  const norm = str => String(str || '').replace(/\s+/g, ' ').trim();
+
+  function lookup(dict, text) {
+    if (!dict || !text) return null;
+    const key = norm(text);
+    if (!key) return null;
+    if (Object.prototype.hasOwnProperty.call(dict, key)) return dict[key];
+    // Try without trailing/leading arrows or punctuation variants
+    const stripped = key.replace(/\s*↗\s*$/, '').trim();
+    if (stripped && stripped !== key && Object.prototype.hasOwnProperty.call(dict, stripped)) {
+      return dict[stripped] + ' ↗';
     }
+    return null;
+  }
+
+  function preserveWhitespace(original, translated) {
+    if (!translated) return original;
+    const lead = original.match(/^\s*/)?.[0] || '';
+    const trail = original.match(/\s*$/)?.[0] || '';
+    return lead + translated + trail;
+  }
+
+  function translateTextNode(node, dict) {
+    if (!node || !node.parentElement) return;
+    const parent = node.parentElement;
+    if (SKIP_TAGS.has(parent.tagName)) return;
+    if (parent.closest('#ga-language-select, [data-no-i18n="true"], .pac-container')) return;
+
+    let original = TEXT_ORIGINALS.get(node);
+    if (original === undefined) {
+      original = node.nodeValue || '';
+      if (!/[A-Za-z]/.test(original)) return;
+      TEXT_ORIGINALS.set(node, original);
+    }
+
+    if (currentLang === 'en' || !dict) {
+      if (node.nodeValue !== original) node.nodeValue = original;
+      return;
+    }
+
+    const translated = lookup(dict, original);
+    if (translated) {
+      const next = preserveWhitespace(original, translated);
+      if (node.nodeValue !== next) node.nodeValue = next;
+    }
+  }
+
+  function translateAttributes(el, dict) {
+    if (!el || SKIP_TAGS.has(el.tagName)) return;
+    if (el.id === 'ga-language-select' || el.closest?.('#ga-language-select')) return;
+    let saved = ATTR_ORIGINALS.get(el);
+    for (const attr of ['placeholder', 'title']) {
+      if (!el.hasAttribute(attr)) continue;
+      if (!saved) {
+        saved = {};
+        ATTR_ORIGINALS.set(el, saved);
+      }
+      if (saved[attr] === undefined) {
+        saved[attr] = el.getAttribute(attr) || '';
+      }
+      const orig = saved[attr];
+      if (currentLang === 'en' || !dict) {
+        if (el.getAttribute(attr) !== orig) el.setAttribute(attr, orig);
+      } else {
+        const translated = lookup(dict, orig);
+        if (translated && el.getAttribute(attr) !== translated) {
+          el.setAttribute(attr, translated);
+        }
+      }
+    }
+  }
+
+  function translateTree(root, dict) {
+    if (!root) return;
+    applying = true;
+    try {
+      if (root === document.body) {
+        if (!origTitle) origTitle = document.title;
+        if (currentLang === 'en' || !dict) {
+          if (origTitle && document.title !== origTitle) document.title = origTitle;
+        } else {
+          const tTitle = lookup(dict, origTitle);
+          if (tTitle) document.title = tTitle;
+        }
+      }
+      if (root.nodeType === Node.TEXT_NODE) {
+        translateTextNode(root, dict);
+        return;
+      }
+      if (root.nodeType === Node.ELEMENT_NODE) {
+        translateAttributes(root, dict);
+      }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          translateTextNode(node, dict);
+        } else if (node.nodeType === Node.ELEMENT_NODE) {
+          translateAttributes(node, dict);
+        }
+      }
+    } finally {
+      applying = false;
+    }
+  }
+
+  async function loadDict(lang) {
+    if (lang === 'en') return {};
+    if (CACHE[lang]) return CACHE[lang];
+    const res = await fetch(`/i18n/${encodeURIComponent(lang)}.json?v=20261203`, { cache: 'force-cache' });
+    if (!res.ok) throw Error(`Missing translation file for ${lang}`);
+    const data = await res.json();
+    CACHE[lang] = data;
+    return data;
+  }
+
+  function updateBanner(code, dict) {
     let banner = document.getElementById('ga-lang-note');
+    const enNote = 'Language preview active · English is the primary contract language; addresses and booking details remain unchanged.';
     if (code !== 'en') {
       if (!banner) {
         banner = document.createElement('div');
         banner.id = 'ga-lang-note';
+        banner.setAttribute('data-no-i18n', 'true');
         banner.style.cssText = 'padding:8px 5%;background:#e9e2d4;color:#202726;font-size:12px;text-align:center;';
-        banner.textContent = 'Language preview active · English is the primary contract language; addresses and booking details remain unchanged.';
         document.querySelector('header')?.after(banner);
       }
+      banner.textContent = lookup(dict, enNote) || enNote;
       banner.hidden = false;
     } else if (banner) {
       banner.hidden = true;
+    }
+  }
+
+  function ensureObserver() {
+    if (observer || !document.body) return;
+    observer = new MutationObserver(mutations => {
+      if (applying || currentLang === 'en' || !currentDict) return;
+      for (const m of mutations) {
+        if (m.type === 'childList') {
+          m.addedNodes.forEach(n => translateTree(n, currentDict));
+        } else if (m.type === 'characterData' && m.target) {
+          const cur = m.target.nodeValue || '';
+          const t = lookup(currentDict, cur);
+          if (t) {
+            TEXT_ORIGINALS.set(m.target, cur);
+            translateTextNode(m.target, currentDict);
+          }
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  }
+
+  async function applyLang(lang) {
+    const code = VALID_CODES.has(lang) ? lang : 'en';
+    currentLang = code;
+    document.documentElement.lang = code;
+    try { localStorage.setItem('ga_site_lang', code); } catch (_) {}
+    try {
+      const dict = await loadDict(code);
+      if (currentLang !== code) return;
+      currentDict = dict;
+      translateTree(document.body, dict);
+      updateBanner(code, dict);
+      ensureObserver();
+    } catch (err) {
+      console.warn('Translation load issue:', err);
     }
   }
 
@@ -61,11 +198,11 @@
     const select = document.createElement('select');
     select.id = 'ga-language-select';
     select.setAttribute('aria-label', 'Language');
-    select.style.cssText = 'border:1px solid #d5d8d0;background:#ffffff;color:#171c1c;padding:6px 10px;border-radius:4px;font-size:12px;cursor:pointer;max-width:125px;';
+    select.style.cssText = 'border:1px solid #d5d8d0;background:#ffffff;color:#171c1c;padding:6px 10px;border-radius:4px;font-size:12px;cursor:pointer;max-width:130px;';
     for (const [val, label] of LANGS) select.append(new Option(label, val));
     let saved = 'en';
     try { saved = localStorage.getItem('ga_site_lang') || 'en'; } catch (_) {}
-    select.value = DICT[saved] ? saved : 'en';
+    select.value = VALID_CODES.has(saved) ? saved : 'en';
     select.addEventListener('change', () => applyLang(select.value));
     header.append(select);
     if (select.value !== 'en') applyLang(select.value);
