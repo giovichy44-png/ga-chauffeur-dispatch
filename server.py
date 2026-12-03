@@ -263,6 +263,60 @@ def cancel_stripe_booking_payment(intent_id):
     return None, "Stripe did not release the payment. Check the payment in Stripe before retrying."
 
 
+def settle_stripe_cancellation_payment(intent_id, mode="FULL_REFUND", charge_amount_gbp=None):
+    """Handle full refund/release, full cancellation charge capture, or discounted/partial cancellation charge via Stripe."""
+    norm_mode = str(mode or "FULL_REFUND").strip().upper()
+    if norm_mode == "FULL_REFUND":
+        return cancel_stripe_booking_payment(intent_id)
+    intent = stripe_api_request(f"payment_intents/{intent_id}", method="GET")
+    if intent.get("id") != intent_id:
+        return None, "Stripe payment could not be verified."
+    status = intent.get("status")
+    intent_pence = int(intent.get("amount_received") or intent.get("amount") or 0)
+    if norm_mode == "FULL_CHARGE":
+        if status == "succeeded":
+            return "PAID", f"Full cancellation charge (£{intent_pence / 100.0:.2f}) retained on captured Stripe payment."
+        if status == "requires_capture":
+            cap = stripe_capture_hold(intent_id)
+            if cap.get("success"):
+                return "PAID", f"Full cancellation charge (£{cap.get('amount_received', intent_pence / 100.0):.2f}) captured via Stripe."
+            return None, f"Stripe capture failed: {cap.get('error', 'Check Stripe dashboard.')}"
+        return None, f"Stripe payment status '{status}' cannot be captured for full charge."
+    if norm_mode == "PARTIAL_CHARGE":
+        try:
+            keep_pence = int(round(max(0.0, float(charge_amount_gbp or 0.0)) * 100))
+        except (ValueError, TypeError):
+            return None, "Invalid custom charge amount."
+        if keep_pence <= 0:
+            return cancel_stripe_booking_payment(intent_id)
+        if intent_pence > 0 and keep_pence > intent_pence:
+            return None, f"Custom charge (£{keep_pence / 100.0:.2f}) cannot exceed the Stripe authorisation (£{intent_pence / 100.0:.2f})."
+        if status == "requires_capture":
+            cap = stripe_capture_hold(intent_id, amount_gbp=keep_pence / 100.0)
+            if cap.get("success"):
+                released = max(0, intent_pence - keep_pence) / 100.0
+                return "PARTIALLY_CHARGED", f"Captured discounted cancellation charge £{keep_pence / 100.0:.2f} via Stripe (£{released:.2f} released back to card)."
+            return None, f"Stripe partial capture failed: {cap.get('error', 'Check Stripe dashboard.')}"
+        if status == "succeeded":
+            refund_pence = max(0, intent_pence - keep_pence)
+            if refund_pence == 0:
+                return "PAID", f"Full charge (£{intent_pence / 100.0:.2f}) retained."
+            refund = stripe_api_request(
+                "refunds",
+                data={"payment_intent": intent_id, "amount": str(refund_pence)},
+                idempotency_key=f"ga-booking-partial-refund-{intent_id}-{refund_pence}",
+            )
+            result = refund.get("status")
+            if refund.get("id", "").startswith("re_") and result in ("succeeded", "pending", "requires_action"):
+                return (
+                    "PARTIALLY_REFUNDED",
+                    f"Refunded £{refund_pence / 100.0:.2f} via Stripe ({refund['id']}); net cancellation charge kept: £{keep_pence / 100.0:.2f}.",
+                )
+            return None, "Stripe did not accept the partial refund. Check Stripe before retrying."
+        return None, f"Stripe payment status '{status}' cannot be adjusted."
+    return cancel_stripe_booking_payment(intent_id)
+
+
 def stripe_create_checkout_session(amount_gbp, booking_ref, customer_email, customer_name, description):
     """Creates a Stripe Checkout Session link to email or WhatsApp directly to a client."""
     data = {
@@ -1337,10 +1391,13 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
     included_miles = 0.0
     excess_miles = 0.0
 
+    pricing_mode = "TIME_AND_MILEAGE"
     if final_type == "Open hours chauffeur service":
         net_fare = 0.0
         service_label = "Open hours"
+        pricing_mode = "OPEN_HOURS"
     elif "hourly" in final_type.lower() or hours_int >= 4:
+        pricing_mode = "HOURLY"
         h = max(4, hours_int if hours_int > 0 else 4)
         billable_hours = float(h)
         if h == 10:
@@ -1387,9 +1444,11 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
         if not route_priced and is_heathrow_or_lcy and in_heathrow_flat_zone:
             net_fare = cfg["heathrow_rate"]
             service_label = "Heathrow / London City Airport Transfer"
+            pricing_mode = "FIXED_AIRPORT"
         elif not route_priced and any(kw in text for kw in outer_airports_kws) and in_outer_airport_flat_zone:
             net_fare = cfg["outer_airports_rate"]
             service_label = "Gatwick / Luton / Stansted / Farnborough Transfer"
+            pricing_mode = "FIXED_AIRPORT"
         elif route_priced:
             # Gatwick-area to/from another airport: base-to-base time & mileage
             billable_hours = round(max(2.0, b2b_mins / 60.0), 2)
@@ -1447,6 +1506,9 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
         "billable_hours": billable_hours,
         "included_miles": included_miles,
         "excess_miles": excess_miles,
+        "hourly_rate": cfg["hourly_rate"],
+        "excess_mile_rate": cfg["excess_mile_rate"],
+        "pricing_mode": pricing_mode,
         "service_type": detected,
         "service_label": service_label,
         "breakdown": {
@@ -6961,7 +7023,17 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         <input type="text" id="mb-notes" placeholder="Nameboard, child seat, or instructions">
       </div>
 
-      <p>Online cancellation is unavailable within two hours of pickup. Contact Dispatch to request cancellation and arrange any applicable cancellation payment.</p>
+      <div style="margin:14px 0;padding:14px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.4);border-radius:8px;">
+        <div style="font-size:13px;font-weight:700;color:#fca5a5;margin-bottom:6px;">Need to Cancel Your Booking?</div>
+        <p style="font-size:12.5px;color:#e5e7eb;line-height:1.5;margin:0 0 10px;">
+          To request a cancellation (especially for <strong>last-minute cancellations within 12 hours of pickup</strong>), please contact Dispatch immediately via WhatsApp, Email, or Phone quoting your booking reference so we can alert your chauffeur and confirm any applicable fee or refund.
+        </p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <a id="mb-cancel-wa" href="https://wa.me/447886622082?text=Hello%20GA%20Chauffeurs%2C%20I%20would%20like%20to%20request%20a%20cancellation%20for%20my%20booking." target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:6px;background:#25D366;color:#fff;font-size:12px;font-weight:700;text-decoration:none;">💬 Cancel via WhatsApp</a>
+          <a id="mb-cancel-email" href="mailto:enquiries@gachauffeurs.co.uk?subject=Booking%20Cancellation%20Request" style="display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:6px;background:#1f2b25;border:1px solid #c9b894;color:#e6d5af;font-size:12px;font-weight:700;text-decoration:none;">✉️ Cancel via Email</a>
+          <a href="tel:+447886622082" style="display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:6px;background:#1f2b25;border:1px solid rgba(255,255,255,0.25);color:#fff;font-size:12px;font-weight:700;text-decoration:none;">📞 Call +44 7886 622082</a>
+        </div>
+      </div>
       <button type="submit" class="btn" id="mb-submit-btn">Save &amp; Update Booking</button>
       <div style="text-align:center;margin-top:12px;font-size:12.5px;color:#aab5ae;">
         Need immediate assistance? Call our 24/7 Dispatch Desk: <a href="tel:+447886622082" style="color:#c9b894;font-weight:bold;">+44 7886 622082</a>
@@ -7031,6 +7103,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         document.getElementById('mb-md').value = b.medium_cases ?? 0;
         document.getElementById('mb-hd').value = b.hand_luggage ?? 1;
         document.getElementById('mb-notes').value = b.special_requests || '';
+        const refCode = b.confirmation_code || code;
+        const cancelTxt = `Hello GA Chauffeurs, I would like to request cancellation for booking ${refCode} (${b.customer_name || ''}, pickup ${b.pickup_datetime || ''}). Please confirm cancellation and any applicable fee or refund.`;
+        const waBtn = document.getElementById('mb-cancel-wa');
+        if (waBtn) waBtn.href = 'https://wa.me/447886622082?text=' + encodeURIComponent(cancelTxt);
+        const emBtn = document.getElementById('mb-cancel-email');
+        if (emBtn) emBtn.href = 'mailto:enquiries@gachauffeurs.co.uk?subject=' + encodeURIComponent('Cancellation Request: ' + refCode) + '&body=' + encodeURIComponent(cancelTxt);
 
         const isSClass = String(b.vehicle_class || '').toLowerCase().includes('s_class') || String(b.vehicle_class || '').toLowerCase().includes('s-class');
         if (isSClass) {
@@ -7301,26 +7379,56 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         elif action == "CANCEL":
             intent_id = booking.get("stripe_payment_intent_id") or booking.get("card_auth_code") or ""
+            cancel_mode = str(payload.get("cancel_mode") or ("FULL_REFUND" if refund_requested else "")).strip().upper()
+            charge_amount = payload.get("charge_amount")
+            cancel_channel = str(payload.get("cancellation_channel") or "").strip()[:80]
+            cancel_reason = str(payload.get("cancellation_reason") or "").strip()[:300]
             payment_note = ""
             if re.fullmatch(r"pi_[A-Za-z0-9_]+", intent_id):
-                if not refund_requested:
+                if not cancel_mode:
                     conn.close()
                     self.send_json({"error": "Use Cancel booking and refund/release Stripe payment."}, 409)
                     return
-                payment_status, payment_note = cancel_stripe_booking_payment(intent_id)
+                payment_status, payment_note = settle_stripe_cancellation_payment(
+                    intent_id, mode=cancel_mode, charge_amount_gbp=charge_amount
+                )
                 if payment_status is None:
                     conn.close()
                     self.send_json({"error": payment_note}, 409)
                     return
                 cursor.execute("UPDATE bookings SET payment_status=? WHERE id=?", (payment_status, booking_id))
-            elif refund_requested and booking.get("payment_status") == "PAID":
+                if cancel_mode == "PARTIAL_CHARGE" and charge_amount not in (None, ""):
+                    kept = round(max(0.0, float(charge_amount)), 2)
+                    cursor.execute("UPDATE bookings SET total_fare=? WHERE id=?", (kept, booking_id))
+            elif cancel_mode == "FULL_REFUND" and booking.get("payment_status") == "PAID":
                 conn.close()
                 self.send_json({"error": "No Stripe booking payment is linked. Verify and reverse the payment separately."}, 409)
                 return
+            elif cancel_mode == "PARTIAL_CHARGE" and charge_amount not in (None, ""):
+                kept = round(max(0.0, float(charge_amount)), 2)
+                include_vat = bool(float(booking.get("vat_amount") or 0) > 0)
+                new_net = round(kept / 1.20, 2) if include_vat else kept
+                new_vat = round(kept - new_net, 2) if include_vat else 0.0
+                cursor.execute(
+                    """UPDATE bookings SET fare_amount=?, parking_fee=0, dropoff_fee=0, waiting_fee=0,
+                                           extra_stops_fee=0, congestion_charge=0, vat_amount=?, total_fare=?
+                       WHERE id=?""",
+                    (new_net, new_vat, kept, booking_id),
+                )
+                payment_note = f"Cancellation fee adjusted to £{kept:.2f}."
+            elif cancel_mode == "FULL_CHARGE":
+                payment_note = f"Full cancellation charge (£{float(booking.get('total_fare') or 0):.2f}) retained."
             new_booking_status = "CANCELLED"
             if chauffeur_id:
                 cursor.execute("UPDATE chauffeurs SET status = 'AVAILABLE', active_booking_id = NULL WHERE id = ? AND active_booking_id = ?", (chauffeur_id, booking_id))
-            details = f"Booking {booking['confirmation_code']} cancelled." + (f" {payment_note}" if payment_note else "")
+            meta_parts = []
+            if cancel_channel:
+                meta_parts.append(f"Request via {cancel_channel}")
+            if cancel_reason:
+                meta_parts.append(f"Reason: {cancel_reason}")
+            if payment_note:
+                meta_parts.append(payment_note)
+            details = f"Booking {booking['confirmation_code']} cancelled." + (f" {' · '.join(meta_parts)}" if meta_parts else "")
             actor = "Dispatcher"
             cursor.execute("""UPDATE invoices SET delivery='review'
                 WHERE booking_id=? AND delivery IN ('draft','failed','queued') AND archived_at IS NULL""", (booking_id,))

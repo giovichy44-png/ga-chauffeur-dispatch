@@ -187,7 +187,7 @@ def driving_route(pickup,dropoff,key,*,stops=(),tracking=False):
             base_verified = True
     except (OSError, KeyError, ValueError, QuoteUnavailable):
         pass
-    return {'path':path,'distance_miles':oneway_miles,'duration_minutes':oneway_minutes,'base_to_base_miles':b2b_miles,'base_to_base_minutes':b2b_minutes,'base_to_base_verified':base_verified,'pickup_location':p,'dropoff_location':d,'congestion_charge':18 if any(in_zone(point) for point in (p,*locations,d)) else 0}
+    return {'path':path,'distance_miles':oneway_miles,'duration_minutes':oneway_minutes,'base_to_base_miles':b2b_miles,'base_to_base_minutes':b2b_minutes,'base_to_base_verified':base_verified,'pickup_location':p,'dropoff_location':d,'stop_locations':locations,'congestion_charge':18 if any(in_zone(point) for point in (p,*locations,d)) else 0}
 
 def totals(base,parking,dropoff,zone_charge):
     """Requested £18 added once to final bill. Existing tax on other fares retained."""

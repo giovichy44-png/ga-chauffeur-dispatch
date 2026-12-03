@@ -66,23 +66,25 @@ def issue(data,normalize,tariff,client, *, preview=False):
     hourly = spec['service'] in ('Hourly chauffeur service', 'Open hours chauffeur service')
     priced_stops = [] if hourly else spec['stops']
     with _lock:
-        # Bound both per-client and total spend; trust socket address, not supplied forwarding headers.
-        for key in list(_limits):
-            if _limits[key][0]<now-60: del _limits[key]
-        for key,cap in [(client,20),('__global__',120)]:
-            start,count=_limits.get(key,(now,0))
-            if count>=cap: raise zone.QuoteUnavailable('Too many quote requests. Please wait a minute.')
-            _limits[key]=(start,count+1)
         cache_key=(spec['pickup'],spec['dropoff'],tuple(priced_stops))
         cached=_cache.get(cache_key)
-        if cached and cached[0]>now: route=cached[1]
-        else: route=None
+        if cached and cached[0]>now:
+            route=cached[1]
+        else:
+            route=None
+            # Only rate-limit uncached Google Maps lookups; cached multi-vehicle quotes cost zero API calls.
+            for key in list(_limits):
+                if _limits[key][0]<now-60: del _limits[key]
+            for key,cap in [(client,120),('__global__',600)]:
+                start,count=_limits.get(key,(now,0))
+                if count>=cap: raise zone.QuoteUnavailable('Too many quote requests. Please wait a moment.')
+                _limits[key]=(start,count+1)
     if route is None:
         key=os.environ['GOOGLE_MAPS_SERVER_KEY']
         if spec['dropoff'].lower() == 'as directed':
             pickup = zone.geocode(spec['pickup'], key)
             route = dict(path=[], distance_miles=0, duration_minutes=0, pickup_location=pickup,
-                         dropoff_location=pickup, congestion_charge=zone.surcharge(pickup, pickup), as_directed=True)
+                         dropoff_location=pickup, stop_locations=[], congestion_charge=zone.surcharge(pickup, pickup), as_directed=True)
         elif priced_stops:
             route = zone.driving_route(spec['pickup'], spec['dropoff'], key, stops=priced_stops)
         else:
@@ -110,8 +112,12 @@ def issue(data,normalize,tariff,client, *, preview=False):
         billable_hours=fare.get('billable_hours', 0),
         included_miles=fare.get('included_miles', 0),
         excess_miles=fare.get('excess_miles', 0),
+        hourly_rate=fare.get('hourly_rate', 0),
+        excess_mile_rate=fare.get('excess_mile_rate', 3.0),
+        pricing_mode=fare.get('pricing_mode', ''),
         pickup_location=route['pickup_location'],
         dropoff_location=route['dropoff_location'],
+        stop_locations=route.get('stop_locations', []),
         service_label=fare['service_label']
     )
     return dict(summary,path=route['path'],as_directed=route.get('as_directed',False),expires=int(now)+900,quote_token=zone.sign_quote(summary,os.environ['QUOTE_SIGNING_SECRET'],now))

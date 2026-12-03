@@ -1286,6 +1286,7 @@ function renderCdsDispatchTable(filtered) {
                   : `<button type="button" class="excel-act-btn gold" onclick="createOrOpenBookingInvoice('${b.id}')">🧾 Create Invoice</button>`}
                 <button type="button" class="excel-act-btn" onclick="requestTaxInvoice('${b.id}')">Request tax invoice</button>
                 ${b.payment_status === 'PRE_AUTHORIZED' ? `<button type="button" class="excel-act-btn" style="border-color:#4ade80;color:#4ade80;" onclick="captureBookingPayment('${b.id}', ${b.total_fare || b.fare_amount})">💳 Capture £${fareVal}</button>` : ''}
+                ${b.status !== 'CANCELLED' ? `<button type="button" class="excel-act-btn" style="border-color:#ef4444;background:rgba(220,38,38,0.16);color:#fca5a5;font-weight:700;" onclick="openCancelBookingModal('${b.id}')">❌ Cancel &amp; Refund / Fee</button>` : ''}
               </div>
             </div>
             <!-- Box 4: Parking Tickets & Job Attachments -->
@@ -1463,6 +1464,92 @@ window.submitEmailAttachments = async function(e) {
     alert('Failed to send attachments.');
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Send to Client ↗'; }
+  }
+};
+
+let activeCancelBookingTotal = 0;
+window.openCancelBookingModal = function(bookingId) {
+  const b = (App.bookings || []).find(x => x.id === bookingId);
+  if (!b) return;
+  activeCancelBookingTotal = Number(b.total_fare || b.fare_amount || 0);
+  document.getElementById('cancel-booking-id').value = b.id;
+  document.getElementById('cancel-modal-title').textContent = `❌ Cancel Booking · ${b.confirmation_code}`;
+  document.getElementById('cancel-booking-summary').innerHTML =
+    `<strong>${escapeHtml(b.customer_name || '')}</strong> · ${escapeHtml(b.pickup_datetime || '')}<br>` +
+    `Payment Status: <strong>${escapeHtml((b.payment_status || 'PENDING').replace(/_/g, ' '))}</strong> · Current Total: <strong>£${activeCancelBookingTotal.toFixed(2)}</strong>`;
+  document.getElementById('cancel-full-amt').textContent = `£${activeCancelBookingTotal.toFixed(2)}`;
+  document.getElementById('cancel-reason').value = '';
+  document.getElementById('cancel-custom-amount').value = activeCancelBookingTotal > 0 ? (activeCancelBookingTotal / 2).toFixed(2) : '0.00';
+  document.getElementById('cancel-custom-amount').max = activeCancelBookingTotal > 0 ? String(activeCancelBookingTotal.toFixed(2)) : '';
+  const defaultRadio = document.querySelector('input[name="cancel_mode"][value="FULL_REFUND"]');
+  if (defaultRadio) defaultRadio.checked = true;
+  syncCancelModeUi();
+  openModal('modal-cancel-booking');
+};
+
+window.syncCancelModeUi = function() {
+  const mode = document.querySelector('input[name="cancel_mode"]:checked')?.value || 'FULL_REFUND';
+  const wrap = document.getElementById('cancel-partial-wrap');
+  if (wrap) wrap.style.display = mode === 'PARTIAL_CHARGE' ? 'block' : 'none';
+  const btn = document.getElementById('btn-confirm-cancel');
+  if (btn) {
+    btn.textContent = mode === 'FULL_REFUND'
+      ? 'Cancel & Full Refund / Release'
+      : mode === 'FULL_CHARGE'
+        ? `Cancel & Charge Full £${activeCancelBookingTotal.toFixed(2)}`
+        : 'Cancel & Apply Custom Charge';
+  }
+  updateCancelDiscountHint();
+};
+
+window.updateCancelDiscountHint = function() {
+  const hint = document.getElementById('cancel-discount-hint');
+  if (!hint) return;
+  const keep = Math.max(0, Number(document.getElementById('cancel-custom-amount')?.value || 0));
+  const diff = Math.max(0, activeCancelBookingTotal - keep);
+  hint.textContent = `Customer pays £${keep.toFixed(2)} · Discount / Refunded back: £${diff.toFixed(2)}`;
+};
+
+window.submitCancelBookingModal = async function(e) {
+  e.preventDefault();
+  const bookingId = document.getElementById('cancel-booking-id').value;
+  const mode = document.querySelector('input[name="cancel_mode"]:checked')?.value || 'FULL_REFUND';
+  const channel = document.getElementById('cancel-channel')?.value || 'Dispatch';
+  const reason = document.getElementById('cancel-reason')?.value.trim() || '';
+  const customAmt = document.getElementById('cancel-custom-amount')?.value;
+  const btn = document.getElementById('btn-confirm-cancel');
+  if (mode === 'PARTIAL_CHARGE' && (!customAmt || Number(customAmt) < 0)) {
+    alert('Please enter a valid custom charge amount (£).');
+    return;
+  }
+  if (btn) { btn.disabled = true; btn.textContent = 'Processing…'; }
+  try {
+    const payload = {
+      action: mode === 'FULL_REFUND' ? 'CANCEL_AND_REFUND' : 'CANCEL',
+      cancel_mode: mode,
+      cancellation_channel: channel,
+      cancellation_reason: reason
+    };
+    if (mode === 'PARTIAL_CHARGE') payload.charge_amount = parseFloat(customAmt);
+    const res = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}/action`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not cancel booking.');
+      return;
+    }
+    closeModal('modal-cancel-booking');
+    showToast(`✅ ${data.details || 'Booking cancelled.'}`);
+    App.renderedJobRows = '';
+    loadData();
+  } catch (err) {
+    alert('Failed to cancel booking.');
+  } finally {
+    if (btn) btn.disabled = false;
+    syncCancelModeUi();
   }
 };
 
@@ -2380,11 +2467,9 @@ async function deleteFleetChauffeur(chId) {
 // Live Action execution
 async function triggerAction(bookingId, action) {
   if (action === 'CANCEL') {
-    if (!confirm('Cancel this booking? Any captured Stripe booking payment will be refunded. An uncaptured hold will be released.')) {
-      renderJobsList();
-      return;
-    }
-    action = 'CANCEL_AND_REFUND';
+    renderJobsList();
+    openCancelBookingModal(bookingId);
+    return;
   }
   try {
     const res = await fetch(`/api/bookings/${bookingId}/action`, {

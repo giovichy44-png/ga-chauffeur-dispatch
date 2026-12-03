@@ -1083,3 +1083,24 @@ class DispatchBookingChanges(unittest.TestCase):
                     self.assertTrue(em_body.get("success"))
                     self.assertTrue(em_body.get("queued"))
                     self.assertEqual(em_body.get("attachments_sent"), ["t5_parking.jpg"])
+
+                    # 15. Cancellation with discounted partial capture (pre-auth) and partial refund (already captured)
+                    with patch.object(server, "stripe_api_request") as mock_stripe:
+                        mock_stripe.side_effect = [
+                            {"id": "pi_part_hold_1", "status": "requires_capture", "amount": 20000},
+                            {"id": "pi_part_hold_1", "status": "succeeded", "amount_received": 10000},
+                        ]
+                        st_hold, note_hold = server.settle_stripe_cancellation_payment("pi_part_hold_1", mode="PARTIAL_CHARGE", charge_amount_gbp=100.0)
+                        self.assertEqual(st_hold, "PARTIALLY_CHARGED")
+                        self.assertIn("£100.00", note_hold)
+                        self.assertEqual(mock_stripe.call_args_list[1].kwargs["data"]["amount_to_capture"], "10000")
+
+                        mock_stripe.reset_mock()
+                        mock_stripe.side_effect = [
+                            {"id": "pi_part_paid_2", "status": "succeeded", "amount_received": 20000},
+                            {"id": "re_part_120", "status": "succeeded"},
+                        ]
+                        st_paid, note_paid = server.settle_stripe_cancellation_payment("pi_part_paid_2", mode="PARTIAL_CHARGE", charge_amount_gbp=80.0)
+                        self.assertEqual(st_paid, "PARTIALLY_REFUNDED")
+                        self.assertIn("£120.00", note_paid)
+                        self.assertEqual(mock_stripe.call_args_list[1].kwargs["data"]["amount"], "12000")

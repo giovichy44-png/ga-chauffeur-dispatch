@@ -113,14 +113,22 @@
 
   // 4 Streamlined Steps
   let currentStep = 1;
+  let editingFromStep4 = false;
   const totalSteps = 4;
   const stepPanels = document.querySelectorAll('.booking-step-panel');
   const stepIndicators = document.querySelectorAll('.step-indicator');
   const whatsappLinks = document.querySelectorAll('.ga-whatsapp-trigger');
 
+  function syncReturnReviewBanner() {
+    const banner = document.getElementById('ga-return-review-banner');
+    if (banner) banner.style.display = (editingFromStep4 && currentStep < 4) ? 'flex' : 'none';
+  }
+
   function setStep(step) {
     if (step < 1 || step > totalSteps) return;
     currentStep = step;
+    if (step === 4) editingFromStep4 = false;
+    syncReturnReviewBanner();
     if (reviewConfirmed) {
       reviewConfirmed.checked = false;
       reviewConfirmed.required = step === totalSteps;
@@ -182,10 +190,104 @@
     ind.addEventListener('click', () => {
       const targetStep = parseInt(ind.dataset.step, 10);
       if (targetStep < currentStep || validateCurrentStep(currentStep)) {
+        if (currentStep === 4 && targetStep < 4) editingFromStep4 = true;
         setStep(targetStep);
       }
     });
   });
+
+  window.jumpFromStep4ToStep = function(targetStep) {
+    editingFromStep4 = true;
+    ['route', 'vehicle', 'datetime', 'passenger'].forEach(k => {
+      const el = document.getElementById('step4-edit-' + k);
+      if (el) el.hidden = true;
+    });
+    setStep(targetStep);
+  };
+
+  window.returnToStep4Review = function() {
+    editingFromStep4 = false;
+    setStep(4);
+  };
+
+  window.toggleStep4QuickEdit = function(section) {
+    const panel = document.getElementById('step4-edit-' + section);
+    if (!panel) return;
+    const willOpen = panel.hidden;
+    ['route', 'vehicle', 'datetime', 'passenger'].forEach(k => {
+      const el = document.getElementById('step4-edit-' + k);
+      if (el) el.hidden = true;
+    });
+    if (!willOpen) return;
+    if (section === 'route') {
+      const pu = document.getElementById('s4-pickup');
+      const dr = document.getElementById('s4-dropoff');
+      if (pu) pu.value = document.getElementById('booking-pickup')?.value || '';
+      if (dr) dr.value = document.getElementById('booking-destination')?.value || '';
+    } else if (section === 'vehicle') {
+      const sv = document.getElementById('s4-vehicle');
+      if (sv && form.elements.vehicle) sv.value = form.elements.vehicle.value;
+    } else if (section === 'datetime') {
+      const sd = document.getElementById('s4-date');
+      const st = document.getElementById('s4-time');
+      if (sd && dateInput) sd.value = dateInput.value;
+      if (st && timeInput) st.value = timeInput.value;
+    } else if (section === 'passenger') {
+      const nm = document.getElementById('s4-name');
+      const ph = document.getElementById('s4-phone');
+      const em = document.getElementById('s4-email');
+      const fl = document.getElementById('s4-flight');
+      const nt = document.getElementById('s4-notes');
+      if (nm) nm.value = form.elements.name?.value || '';
+      if (ph) ph.value = form.elements.phone?.value || '';
+      if (em) em.value = form.elements.email?.value || '';
+      if (fl) fl.value = form.querySelector('#booking-flight')?.value || '';
+      if (nt) nt.value = form.elements.requests?.value || '';
+    }
+    panel.hidden = false;
+  };
+
+  window.saveStep4QuickEdit = function(section) {
+    const panel = document.getElementById('step4-edit-' + section);
+    if (section === 'route') {
+      const newPu = (document.getElementById('s4-pickup')?.value || '').trim();
+      const newDo = (document.getElementById('s4-dropoff')?.value || '').trim();
+      const puInput = document.getElementById('booking-pickup');
+      const doInput = document.getElementById('booking-destination');
+      if (newPu && puInput) {
+        puInput.value = newPu;
+        delete puInput.dataset.lat; delete puInput.dataset.lng;
+      }
+      if (newDo && doInput) {
+        doInput.value = newDo;
+        delete doInput.dataset.lat; delete doInput.dataset.lng;
+      }
+      detectAutoService();
+      updateRouteAndMetrics();
+    } else if (section === 'vehicle') {
+      const sv = document.getElementById('s4-vehicle')?.value;
+      if (sv) selectVehicle(sv);
+    } else if (section === 'datetime') {
+      const sd = document.getElementById('s4-date')?.value;
+      const st = document.getElementById('s4-time')?.value;
+      if (sd && dateInput) dateInput.value = sd;
+      if (st && timeInput) timeInput.value = st;
+      syncDateTime();
+    } else if (section === 'passenger') {
+      if (form.elements.name) form.elements.name.value = (document.getElementById('s4-name')?.value || '').trim();
+      if (form.elements.phone) form.elements.phone.value = (document.getElementById('s4-phone')?.value || '').trim();
+      if (form.elements.email) {
+        form.elements.email.value = (document.getElementById('s4-email')?.value || '').trim();
+        form.elements.email.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      const flEl = form.querySelector('#booking-flight');
+      if (flEl) flEl.value = (document.getElementById('s4-flight')?.value || '').trim();
+      if (form.elements.requests) form.elements.requests.value = (document.getElementById('s4-notes')?.value || '').trim();
+      updatePricingAndReview();
+      updateWhatsAppLinks();
+    }
+    if (panel) panel.hidden = true;
+  };
 
   function getAddressVal(id) {
     const input = document.getElementById(id);
@@ -480,6 +582,7 @@
   let trafficLayer = null;
   let pickupMarker = null;
   let dropoffMarker = null;
+  let stopMarkers = [];
   let routeLines = [];
 
   function drawBookingRoute(path) {
@@ -602,8 +705,11 @@
            lat >= 49.5 && lat <= 61.0 && lng >= -8.6 && lng <= 2.5;
   }
 
-  function updatePins(pCoords, dCoords, bounds) {
+  function updatePins(pCoords, dCoords, bounds, stopLocations = [], stopAddresses = []) {
     if (!gMap || !window.google || !window.google.maps) return;
+
+    stopMarkers.forEach(m => m.setMap(null));
+    stopMarkers = [];
 
     const pLat = typeof pCoords?.lat === 'function' ? pCoords.lat() : Number(pCoords?.lat);
     const pLng = typeof pCoords?.lng === 'function' ? pCoords.lng() : Number(pCoords?.lng);
@@ -613,7 +719,7 @@
         pickupMarker = new google.maps.Marker({
           position: posA,
           map: gMap,
-          title: 'Pickup Location',
+          title: 'A · Pickup Location',
           icon: getPinIcon('A', '#059669', '#10b981')
         });
       } else {
@@ -625,6 +731,23 @@
       pickupMarker.setMap(null);
     }
 
+    (Array.isArray(stopLocations) ? stopLocations : []).forEach((sCoords, idx) => {
+      const sLat = typeof sCoords?.lat === 'function' ? sCoords.lat() : Number(sCoords?.lat);
+      const sLng = typeof sCoords?.lng === 'function' ? sCoords.lng() : Number(sCoords?.lng);
+      if (isValidUkCoord(sLat, sLng)) {
+        const posS = new google.maps.LatLng(sLat, sLng);
+        const stopLabel = `Stop ${idx + 1}${stopAddresses[idx] ? ': ' + stopAddresses[idx] : ''}`;
+        const sm = new google.maps.Marker({
+          position: posS,
+          map: gMap,
+          title: stopLabel,
+          icon: getPinIcon(String(idx + 1), '#b45309', '#f59e0b')
+        });
+        stopMarkers.push(sm);
+        if (bounds) bounds.extend(posS);
+      }
+    });
+
     const dLat = typeof dCoords?.lat === 'function' ? dCoords.lat() : Number(dCoords?.lat);
     const dLng = typeof dCoords?.lng === 'function' ? dCoords.lng() : Number(dCoords?.lng);
     if (isValidUkCoord(dLat, dLng)) {
@@ -633,7 +756,7 @@
         dropoffMarker = new google.maps.Marker({
           position: posB,
           map: gMap,
-          title: 'Drop-off Destination',
+          title: 'B · Drop-off Destination',
           icon: getPinIcon('B', '#1d4ed8', '#2563eb')
         });
       } else {
@@ -683,12 +806,15 @@
           if(path.length){
             drawBookingRoute(path);
             const bounds=new google.maps.LatLngBounds();path.forEach(p=>bounds.extend(p));
-            updatePins(q.pickup_location,q.dropoff_location,bounds);gMap.fitBounds(bounds,40);
+            updatePins(q.pickup_location,q.dropoff_location,bounds,q.stop_locations||[],stops.values());gMap.fitBounds(bounds,40);
           }
         }
         if(distEl)distEl.textContent=q.as_directed?'As directed':q.distance_miles.toFixed(1)+' miles';
         if(durEl)durEl.textContent=q.as_directed?(spec.service.startsWith('Open hours')?'Open hours':spec.hours+' hours'):Math.round(q.duration_minutes)+' minutes';
-        if(locsEl)locsEl.textContent=spec.pickup+' → '+spec.dropoff;
+        if(locsEl){
+          const stopParts=stops.values().map((st,i)=>`Stop ${i+1}: ${st}`);
+          locsEl.textContent=['A: '+spec.pickup,...stopParts,'B: '+spec.dropoff].join(' → ');
+        }
         updatePricingAndReview();
       }catch(error){
         if(requestId!==routeRequestId)return;
@@ -835,14 +961,77 @@
       hasParking=parkingFee>0;hasDropoffCharge=dropoffFee>0;hasCongestion=congestionFee>0;
       if(submitBtn)submitBtn.disabled=false;
     }
-    // Update vehicle card prices in Step 2
+    // Simple, plain-English charge breakdown renderer for Step 2 & Step 4
+    function renderSimpleBreakdownHtml(q, fallbackData) {
+      const stopCount = stops.values().length;
+      if (q && q.service === 'Open hours chauffeur service') {
+        return '<div class="ga-bd-row"><span>Open hours chauffeur hire</span><strong>Billed after journey</strong></div>';
+      }
+      const data = q || fallbackData;
+      if (!data) return '<span style="color:#64748b;">Enter pickup &amp; destination to view breakdown.</span>';
+      const rows = [];
+      const baseFare = Number(data.base_fare ?? data.base ?? 0);
+      const hrs = Number(data.billable_hours || 0);
+      const hrRate = Number(data.hourly_rate || 0);
+      const incMi = Number(data.included_miles || 0);
+      const exMi = Number(data.excess_miles || 0);
+      const exRate = Number(data.excess_mile_rate || 3);
+      const parkFee = Number(data.parking_fee || 0);
+      const dropFee = Number(data.dropoff_fee || 0);
+      const ccFee = Number(data.congestion_charge || 0);
+      const vatAmt = Number(data.vat_amount || 0);
+      const totAmt = Number(data.total_fare || 0);
+
+      if (hrs > 0 && hrRate > 0) {
+        const extraCost = exMi > 0 ? Math.round(exMi * exRate * 100) / 100 : 0;
+        const hrsCost = Math.max(0, Math.round((baseFare - extraCost) * 100) / 100);
+        rows.push(`<div class="ga-bd-row"><span>Driving time (${hrs} hr${hrs === 1 ? '' : 's'} × £${hrRate}/hr)</span><span>£${hrsCost.toFixed(2)}</span></div>`);
+        const subParts = [];
+        if (incMi > 0) subParts.push(`Includes ${Math.round(incMi)} miles`);
+        if (stopCount > 0) subParts.push(`${stopCount} stop${stopCount > 1 ? 's' : ''} included`);
+        if (subParts.length) rows.push(`<div class="ga-bd-sub">${subParts.join(' · ')}</div>`);
+        if (exMi > 0) {
+          rows.push(`<div class="ga-bd-row"><span>Extra mileage (${exMi.toFixed(1)} mi × £${exRate}/mi)</span><span>£${extraCost.toFixed(2)}</span></div>`);
+        }
+      } else {
+        const label = data.pricing_mode === 'FIXED_AIRPORT' ? 'Fixed airport tariff' : (data.service_label || 'Base journey fare');
+        rows.push(`<div class="ga-bd-row"><span>${label}</span><span>£${baseFare.toFixed(2)}</span></div>`);
+        if (stopCount > 0) rows.push(`<div class="ga-bd-sub">Includes ${stopCount} stop${stopCount > 1 ? 's' : ''}</div>`);
+      }
+      if (parkFee > 0) rows.push(`<div class="ga-bd-row"><span>Airport parking (pickup)</span><span>£${parkFee.toFixed(2)}</span></div>`);
+      if (dropFee > 0) rows.push(`<div class="ga-bd-row"><span>Airport parking (drop-off)</span><span>£${dropFee.toFixed(2)}</span></div>`);
+      if (ccFee > 0) rows.push(`<div class="ga-bd-row"><span>London Congestion Charge (no VAT)</span><span>£${ccFee.toFixed(2)}</span></div>`);
+      rows.push(`<div class="ga-bd-row"><span>VAT (20%)</span><span>£${vatAmt.toFixed(2)}</span></div>`);
+      rows.push(`<div class="ga-bd-row ga-bd-total"><span>Total</span><span>£${totAmt.toFixed(2)}</span></div>`);
+      return rows.join('');
+    }
+
+    // Update vehicle card prices & breakdowns in Step 2
     const sPrice = document.querySelector('#price-sclass');
     const vPrice = document.querySelector('#price-vclass');
     const rPrice = document.querySelector('#price-rr');
+    const sBd = document.querySelector('#breakdown-sclass');
+    const vBd = document.querySelector('#breakdown-vclass');
+    const rBd = document.querySelector('#breakdown-rr');
 
     if (serverQuotes) {
       const spec=quoteSpec(), key=window.GAServerQuote.key(spec);
-      [[sPrice,'mercedes_s_class'],[vPrice,'mercedes_v_class'],[rPrice,'range_rover_autobiography']].forEach(async([el,vehicle])=>{if(!el)return;el.textContent='Verifying…';try{const q=await window.GAServerQuote.get({...spec,vehicle});if(window.GAServerQuote.key(quoteSpec())===key)el.textContent=spec.service.startsWith('Open hours')?'Billed after the journey':'£'+q.total_fare.toFixed(2);}catch(e){if(window.GAServerQuote.key(quoteSpec())===key)el.textContent=e.message;}});
+      [[sPrice,sBd,'mercedes_s_class'],[vPrice,vBd,'mercedes_v_class'],[rPrice,rBd,'range_rover_autobiography']].forEach(async([el,bdEl,vehicle])=>{
+        if(!el)return;
+        el.textContent='Verifying…';
+        try{
+          const q=await window.GAServerQuote.get({...spec,vehicle});
+          if(window.GAServerQuote.key(quoteSpec())===key){
+            el.textContent=spec.service.startsWith('Open hours')?'Billed after the journey':'£'+q.total_fare.toFixed(2);
+            if(bdEl)bdEl.innerHTML=renderSimpleBreakdownHtml(q);
+          }
+        }catch(e){
+          if(window.GAServerQuote.key(quoteSpec())===key){
+            el.textContent=e.message;
+            if(bdEl)bdEl.innerHTML='<span style="color:#b91c1c;">'+String(e.message||'Quote unavailable')+'</span>';
+          }
+        }
+      });
     } else if (isHourly) {
       if (sPrice) sPrice.textContent = `£340.00`;
       if (vPrice) vPrice.textContent = `£380.00`;
@@ -852,6 +1041,14 @@
       if (sPrice) sPrice.textContent = isOuter ? '£305.00' : '£165.00';
       if (vPrice) vPrice.textContent = isOuter ? '£315.00' : '£175.00';
       if (rPrice) rPrice.textContent = isOuter ? '£405.00' : '£225.00';
+    }
+
+    const revFullBd = document.querySelector('#review-full-breakdown');
+    if (revFullBd) {
+      revFullBd.innerHTML = renderSimpleBreakdownHtml(
+        serverQuotes ? currentQuote() : null,
+        { base_fare: base, parking_fee: parkingFee, dropoff_fee: dropoffFee, congestion_charge: congestionFee, vat_amount: tax, total_fare: total }
+      );
     }
 
     // Update Step 4 Itemized Receipt

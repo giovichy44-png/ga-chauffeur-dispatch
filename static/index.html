@@ -1146,12 +1146,66 @@
     </div>
   </div>
 
+  <div class="modal-backdrop" id="modal-cancel-booking" style="display:none;">
+    <div class="modal-box" style="max-width: 560px; width: 95%;">
+      <div class="modal-head">
+        <h3 id="cancel-modal-title">❌ Cancel Booking &amp; Payment Settlement</h3>
+        <button type="button" class="modal-x" onclick="closeModal('modal-cancel-booking')">Close</button>
+      </div>
+      <form class="modal-body" onsubmit="submitCancelBookingModal(event)" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="cancel-booking-id">
+        <div id="cancel-booking-summary" style="padding:10px 12px; background:rgba(239,68,68,0.1); border:1px solid rgba(239,68,68,0.4); border-radius:8px; font-size:12.5px; color:#fecaca;"></div>
+        <div class="form-group-grid two-col" style="gap:10px;">
+          <div class="field" style="margin:0;">
+            <label for="cancel-channel">How Was Cancellation Requested?</label>
+            <select id="cancel-channel">
+              <option value="WhatsApp">Customer via WhatsApp</option>
+              <option value="Phone Call">Customer via Phone Call</option>
+              <option value="Email">Customer via Email</option>
+              <option value="Last-Minute (<12h)">Last-Minute Cancellation (&lt;12 hrs)</option>
+              <option value="Test Booking">Test Booking / Internal</option>
+              <option value="Dispatch">Dispatch Decision</option>
+            </select>
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="cancel-reason">Reason / Notes (optional)</label>
+            <input type="text" id="cancel-reason" maxlength="250" placeholder="e.g. Flight cancelled / Customer called late">
+          </div>
+        </div>
+        <div style="display:flex; flex-direction:column; gap:8px; padding:12px; background:rgba(15,23,20,0.65); border:1px solid var(--border); border-radius:8px;">
+          <div style="font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--gold-accent); font-weight:700;">Payment / Refund Action</div>
+          <label style="display:flex; align-items:flex-start; gap:8px; font-size:13px; color:#edf0ea; cursor:pointer;">
+            <input type="radio" name="cancel_mode" value="FULL_REFUND" checked onchange="syncCancelModeUi()" style="margin-top:3px; accent-color:#4ade80;">
+            <span><strong style="color:#4ade80;">Full Refund / Release Card Hold (£0.00 charged)</strong><br><small style="color:var(--text-muted);">Releases uncaptured Stripe hold immediately, or issues a 100% full Stripe refund if already captured.</small></span>
+          </label>
+          <label style="display:flex; align-items:flex-start; gap:8px; font-size:13px; color:#edf0ea; cursor:pointer;">
+            <input type="radio" name="cancel_mode" value="FULL_CHARGE" onchange="syncCancelModeUi()" style="margin-top:3px; accent-color:#f59e0b;">
+            <span><strong style="color:#fbbf24;">Charge Full Cancellation Fee (<span id="cancel-full-amt">£0.00</span>)</strong><br><small style="color:var(--text-muted);">Captures the full authorised amount (or keeps full payment) for late / last-minute cancellations.</small></span>
+          </label>
+          <label style="display:flex; align-items:flex-start; gap:8px; font-size:13px; color:#edf0ea; cursor:pointer;">
+            <input type="radio" name="cancel_mode" value="PARTIAL_CHARGE" onchange="syncCancelModeUi()" style="margin-top:3px; accent-color:#38bdf8;">
+            <span><strong style="color:#7dd3fc;">Apply Discount / Custom Cancellation Charge (£)</strong><br><small style="color:var(--text-muted);">Enter a reduced amount to charge/keep — Stripe automatically releases or refunds the remaining balance.</small></span>
+          </label>
+          <div id="cancel-partial-wrap" style="display:none; padding-left:24px; margin-top:4px;">
+            <label for="cancel-custom-amount" style="display:block; font-size:12px; color:#7dd3fc; margin-bottom:4px;">Final Amount to Charge / Keep (£ GBP)</label>
+            <input type="number" id="cancel-custom-amount" min="0" step="0.01" placeholder="e.g. 100.00" oninput="updateCancelDiscountHint()" style="max-width:200px;">
+            <div id="cancel-discount-hint" style="font-size:11.5px; color:#cbd5e1; margin-top:4px;"></div>
+          </div>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-cancel-booking')">Back</button>
+          <button type="submit" class="btn btn-gold" id="btn-confirm-cancel" style="background:#dc2626; border-color:#ef4444; color:#fff;">Confirm Cancellation</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div class="toast-stack" id="toast-stack"></div>
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
   <div id="email-undo-bar" hidden aria-live="polite" role="status"></div>
-  <script src="app.js?v=dispatch-20261203d"></script>
+  <script src="app.js?v=dispatch-20261203e"></script>
 </body>
 </html>
