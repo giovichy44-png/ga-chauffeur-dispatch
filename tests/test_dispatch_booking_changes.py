@@ -1049,3 +1049,37 @@ class DispatchBookingChanges(unittest.TestCase):
                     self.assertIsNotNone(alloc_row)
                     self.assertEqual(alloc_row["category"], "ALLOCATION")
                     self.assertEqual(alloc_row["content"], "Full allocation email copy body")
+
+                    # 14. Driver updates parking charge & uploads receipt photo; Dispatch emails receipt attachment to client
+                    cc_bid = cc_body["booking"]["id"]
+                    with db.get_connection() as conn:
+                        conn.execute("UPDATE bookings SET chauffeur_id = 'GA-CHF-03' WHERE id = ?", (cc_bid,))
+                        conn.execute("UPDATE chauffeurs SET driver_token = 'tok-drv-test-14' WHERE id = 'GA-CHF-03'")
+                        conn.commit()
+                    tiny_jpg = "data:image/jpeg;base64," + server.base64.b64encode(b"\xff\xd8\xff\xe0TESTRECEIPT").decode("ascii")
+                    h_dp = make_handler()
+                    h_dp.handle_driver_parking({
+                        "token": "tok-drv-test-14",
+                        "booking_id": cc_bid,
+                        "parking_fee": 18.50,
+                        "notes": "Heathrow T5 Short Stay",
+                        "filename": "t5_parking.jpg",
+                        "mime_type": "image/jpeg",
+                        "file_data": tiny_jpg,
+                    })
+                    dp_body = h_dp.send_json.call_args.args[0]
+                    self.assertTrue(dp_body.get("success"))
+                    self.assertEqual(dp_body["parking_fee"], 18.50)
+                    self.assertEqual(dp_body["total_fare"], 686.50)  # 650 + 18 congestion + 18.50 parking (VAT off)
+                    att_id = dp_body["attachment"]["id"]
+
+                    # Dispatch emails the receipt attachment to client (via 60s Retrieve queue)
+                    h_em = make_handler()
+                    h_em.handle_email_booking_attachments(cc_bid, {
+                        "recipient": "info@ernest-sons.com",
+                        "attachment_ids": [att_id],
+                    })
+                    em_body = h_em.send_json.call_args.args[0]
+                    self.assertTrue(em_body.get("success"))
+                    self.assertTrue(em_body.get("queued"))
+                    self.assertEqual(em_body.get("attachments_sent"), ["t5_parking.jpg"])

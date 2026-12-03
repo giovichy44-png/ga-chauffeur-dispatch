@@ -795,6 +795,7 @@
           </div>
         </div>
         <div class="edit-booking-fields">
+          <label for="eb-parking">Parking charge (£, before VAT)<input id="eb-parking" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
           <label for="eb-waiting">Waiting charge (£, before VAT)<input id="eb-waiting" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
           <div>
             <label for="eb-extra-stops">Extra stops charge (£, before VAT)<input id="eb-extra-stops" class="dispatch-edit-address" type="number" min="0" step="0.01"></label>
@@ -809,7 +810,7 @@
           </label>
           <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #facc15; cursor: pointer;">
             <input type="checkbox" id="eb-include-congestion" style="width: 16px; height: 16px; accent-color: #facc15;">
-            <span><strong>Include London Congestion Charge (£18.00)</strong></span>
+            <span><strong>Include London Congestion Charge (£18.00)</strong> <span id="eb-congestion-hint" style="font-size:11px;font-weight:400;color:var(--text-muted);"></span></span>
           </label>
         </div>
         <div style="background: rgba(201, 184, 148, 0.08); border: 1px solid rgba(201, 184, 148, 0.35); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;">
@@ -1068,12 +1069,89 @@
       <div class="modal-body" id="email-copy-modal-body" style="display:flex; flex-direction:column; gap:12px;"></div>
     </div>
   </div>
+  <div class="modal-backdrop" id="modal-upload-attachment" style="display:none;">
+    <div class="modal-box" style="max-width: 520px; width: 94%;">
+      <div class="modal-head">
+        <h3 id="upload-att-title">📎 Attach Parking Ticket / Receipt</h3>
+        <button type="button" class="modal-x" onclick="closeModal('modal-upload-attachment')">Close</button>
+      </div>
+      <form class="modal-body" onsubmit="submitBookingAttachment(event)" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="att-booking-id">
+        <div class="field" style="margin:0;">
+          <label for="att-file">Select Receipt Photo or PDF *</label>
+          <input type="file" id="att-file" accept="image/*,application/pdf" required>
+        </div>
+        <div class="form-group-grid two-col" style="gap:10px;">
+          <div class="field" style="margin:0;">
+            <label for="att-amount">Parking Amount (£, optional)</label>
+            <input type="number" id="att-amount" min="0" step="0.01" placeholder="e.g. 18.50">
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="att-category">Document Type</label>
+            <select id="att-category">
+              <option value="PARKING_RECEIPT">Parking Receipt / Ticket</option>
+              <option value="TOLL_RECEIPT">Toll / Congestion Receipt</option>
+              <option value="JOB_DOCUMENT">Other Job Attachment</option>
+            </select>
+          </div>
+        </div>
+        <label style="display:flex; align-items:center; gap:8px; font-size:13px; color:#edf0ea; cursor:pointer;">
+          <input type="checkbox" id="att-update-parking" checked style="width:16px; height:16px; accent-color:#c9b894;">
+          <span>Also update this booking's <strong>Parking Charge</strong> to the amount above</span>
+        </label>
+        <div class="field" style="margin:0;">
+          <label for="att-notes">Notes (optional)</label>
+          <input type="text" id="att-notes" maxlength="250" placeholder="e.g. Heathrow T5 Short Stay car park ticket">
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-upload-attachment')">Cancel</button>
+          <button type="submit" class="btn btn-gold" id="btn-submit-attachment">Upload &amp; Attach</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="modal-email-attachments" style="display:none;">
+    <div class="modal-box" style="max-width: 580px; width: 95%;">
+      <div class="modal-head">
+        <h3 id="email-att-title">📧 Email Receipt / Attachments to Client</h3>
+        <button type="button" class="modal-x" onclick="closeModal('modal-email-attachments')">Close</button>
+      </div>
+      <form class="modal-body" onsubmit="submitEmailAttachments(event)" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="email-att-booking-id">
+        <div class="field" style="margin:0;">
+          <label for="email-att-recipient">Client Email Address *</label>
+          <input type="email" id="email-att-recipient" required placeholder="client@company.co.uk">
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="email-att-subject">Email Subject *</label>
+          <input type="text" id="email-att-subject" required maxlength="200">
+        </div>
+        <div class="field" style="margin:0;">
+          <label>Select Attachments to Include *</label>
+          <div id="email-att-list" style="display:flex; flex-direction:column; gap:6px; padding:10px; background:rgba(15,23,20,0.65); border:1px solid var(--border); border-radius:6px;"></div>
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="email-att-message">Message to Client</label>
+          <textarea id="email-att-message" rows="3" maxlength="1500"></textarea>
+        </div>
+        <div style="font-size:11.5px; color:var(--text-muted);">
+          ⏳ Uses the 60-second Retrieve / Unsend window so you can recall the email if needed, and logs a copy in Sent Emails &amp; Outbox.
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-email-attachments')">Cancel</button>
+          <button type="submit" class="btn btn-gold" id="btn-send-attachments">Send to Client ↗</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div class="toast-stack" id="toast-stack"></div>
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
   <div id="email-undo-bar" hidden aria-live="polite" role="status"></div>
-  <script src="app.js?v=dispatch-20261203c"></script>
+  <script src="app.js?v=dispatch-20261203d"></script>
 </body>
 </html>

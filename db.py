@@ -344,6 +344,7 @@ def init_db():
         archive_bcc TEXT,
         pdf_filename TEXT,
         pdf_b64 TEXT,
+        attachments_json TEXT,
         status TEXT NOT NULL DEFAULT 'QUEUED',
         created_at TEXT NOT NULL,
         send_after REAL NOT NULL,
@@ -352,6 +353,27 @@ def init_db():
     )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_queued_emails_status ON queued_emails (status, send_after)")
+    qe_cols = {row["name"] for row in cursor.execute("PRAGMA table_info(queued_emails)")}
+    if "attachments_json" not in qe_cols:
+        cursor.execute("ALTER TABLE queued_emails ADD COLUMN attachments_json TEXT")
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS booking_attachments (
+        id TEXT PRIMARY KEY,
+        booking_id TEXT NOT NULL,
+        chauffeur_id TEXT,
+        uploaded_by TEXT NOT NULL DEFAULT 'DISPATCH',
+        category TEXT NOT NULL DEFAULT 'PARKING_RECEIPT',
+        filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'image/jpeg',
+        file_data TEXT NOT NULL,
+        amount REAL,
+        notes TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE CASCADE
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_booking_attachments_booking ON booking_attachments (booking_id, created_at)")
 
     for tbl_name in ("confirmations", "sent_emails"):
         t_cols = {row["name"] for row in cursor.execute(f"PRAGMA table_info({tbl_name})")}

@@ -1288,6 +1288,36 @@ function renderCdsDispatchTable(filtered) {
                 ${b.payment_status === 'PRE_AUTHORIZED' ? `<button type="button" class="excel-act-btn" style="border-color:#4ade80;color:#4ade80;" onclick="captureBookingPayment('${b.id}', ${b.total_fare || b.fare_amount})">💳 Capture £${fareVal}</button>` : ''}
               </div>
             </div>
+            <!-- Box 4: Parking Tickets & Job Attachments -->
+            <div class="excel-drawer-box" style="grid-column: 1 / -1;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                <div class="excel-drawer-title" style="margin:0;">📎 Parking Receipts &amp; Job Attachments (${(b.attachments || []).length})</div>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <button type="button" class="excel-act-btn gold" onclick="openUploadAttachmentModal('${b.id}')">➕ Attach Receipt / Ticket</button>
+                  ${(b.attachments && b.attachments.length) ? `<button type="button" class="excel-act-btn" style="border-color:#38bdf8;color:#7dd3fc;" onclick="openEmailAttachmentsModal('${b.id}')">📧 Email Attachment(s) to Client</button>` : ''}
+                </div>
+              </div>
+              ${(b.attachments && b.attachments.length) ? `
+                <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(260px, 1fr)); gap:8px;">
+                  ${b.attachments.map(att => `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px; background:rgba(15,23,20,0.65); border:1px solid var(--border); border-radius:6px; font-size:12px;">
+                      <div style="min-width:0;">
+                        <div style="color:#fff; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(att.filename)}">📎 ${escapeHtml(att.filename)}</div>
+                        <div style="font-size:11px; color:var(--text-muted);">
+                          ${escapeHtml(att.uploaded_by || 'Dispatch')}${att.amount != null ? ` · <strong style="color:#38bdf8;">£${Number(att.amount).toFixed(2)}</strong>` : ''} · ${escapeHtml((att.created_at || '').slice(0, 16))}
+                        </div>
+                        ${att.notes ? `<div style="font-size:11px; color:#fde68a; margin-top:2px;">${escapeHtml(att.notes)}</div>` : ''}
+                      </div>
+                      <div style="display:flex; gap:4px; flex-shrink:0;">
+                        <a class="excel-act-btn" style="text-decoration:none; padding:3px 7px;" href="/api/booking-attachments/${encodeURIComponent(att.id)}" target="_blank" rel="noopener noreferrer" title="View attachment">👁️</a>
+                        <a class="excel-act-btn" style="text-decoration:none; padding:3px 7px;" href="/api/booking-attachments/${encodeURIComponent(att.id)}?download=1" title="Download">⬇</a>
+                        <button type="button" class="excel-act-btn" style="padding:3px 7px; border-color:rgba(239,68,68,0.45); color:#f87171;" onclick="deleteBookingAttachment('${escapeHtml(att.id)}', '${escapeHtml(att.filename)}')" title="Delete attachment">🗑</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              ` : '<div style="font-size:12px; color:var(--text-muted);">No parking tickets or files attached yet. Chauffeurs can photograph receipts from the Driver App, or you can attach files here and email them to the client.</div>'}
+            </div>
           </div>
         </td>
       </tr>
@@ -1300,6 +1330,141 @@ function renderCdsDispatchTable(filtered) {
     App.renderedJobRows = rows;
   }
 }
+
+window.openUploadAttachmentModal = function(bookingId) {
+  const b = (App.bookings || []).find(x => x.id === bookingId);
+  if (!b) return;
+  document.getElementById('att-booking-id').value = b.id;
+  document.getElementById('upload-att-title').textContent = `📎 Attach Parking Ticket / Receipt · ${b.confirmation_code}`;
+  document.getElementById('att-file').value = '';
+  document.getElementById('att-amount').value = Number(b.parking_fee || 0) > 0 ? Number(b.parking_fee).toFixed(2) : '';
+  document.getElementById('att-notes').value = '';
+  document.getElementById('att-update-parking').checked = true;
+  openModal('modal-upload-attachment');
+};
+
+function readFileAsBase64DataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Could not read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+window.submitBookingAttachment = async function(e) {
+  e.preventDefault();
+  const btn = document.getElementById('btn-submit-attachment');
+  const bookingId = document.getElementById('att-booking-id').value;
+  const fileInput = document.getElementById('att-file');
+  const file = fileInput && fileInput.files && fileInput.files[0];
+  if (!file) { alert('Please select a photo or PDF file.'); return; }
+  if (file.size > 5 * 1024 * 1024) { alert('File exceeds the 5 MB limit.'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Uploading…'; }
+  try {
+    const dataUrl = await readFileAsBase64DataUrl(file);
+    const rawAmt = document.getElementById('att-amount').value.trim();
+    const payload = {
+      filename: file.name,
+      mime_type: file.type || 'image/jpeg',
+      file_data: dataUrl,
+      category: document.getElementById('att-category').value || 'PARKING_RECEIPT',
+      notes: document.getElementById('att-notes').value.trim(),
+      update_parking_fee: Boolean(document.getElementById('att-update-parking')?.checked && rawAmt !== '')
+    };
+    if (rawAmt !== '') payload.amount = parseFloat(rawAmt);
+    const res = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}/attachments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not upload attachment.');
+      return;
+    }
+    closeModal('modal-upload-attachment');
+    showToast(`📎 Attached ${data.attachment.filename} to booking.`);
+    App.renderedJobRows = '';
+    loadData();
+  } catch (err) {
+    alert('Failed to upload attachment.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Upload & Attach'; }
+  }
+};
+
+window.deleteBookingAttachment = async function(attId, filename) {
+  if (!confirm(`Delete attachment "${filename}" from this booking?`)) return;
+  try {
+    const res = await fetch(`/api/booking-attachments/${encodeURIComponent(attId)}/delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not delete attachment.');
+      return;
+    }
+    showToast(`🗑 Deleted ${filename}.`);
+    App.renderedJobRows = '';
+    loadData();
+  } catch (err) {
+    alert('Failed to delete attachment.');
+  }
+};
+
+window.openEmailAttachmentsModal = function(bookingId) {
+  const b = (App.bookings || []).find(x => x.id === bookingId);
+  if (!b) return;
+  const atts = b.attachments || [];
+  if (!atts.length) { alert('No attachments on this booking yet.'); return; }
+  document.getElementById('email-att-booking-id').value = b.id;
+  document.getElementById('email-att-title').textContent = `📧 Email Attachments · ${b.confirmation_code}`;
+  document.getElementById('email-att-recipient').value = b.customer_email || '';
+  document.getElementById('email-att-subject').value = `Parking Receipt & Attachments: ${b.confirmation_code} - GA Chauffeur Services Limited`;
+  document.getElementById('email-att-message').value =
+    `Please find attached the parking receipt / ticket document(s) for your chauffeur booking ${b.confirmation_code} (${b.pickup_datetime || ''}).`;
+  document.getElementById('email-att-list').innerHTML = atts.map(att => `
+    <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:#edf0ea; cursor:pointer;">
+      <input type="checkbox" class="email-att-checkbox" value="${escapeHtml(att.id)}" checked style="width:15px; height:15px; accent-color:#c9b894;">
+      <span>📎 <strong>${escapeHtml(att.filename)}</strong>${att.amount != null ? ` (£${Number(att.amount).toFixed(2)})` : ''} <span style="color:var(--text-muted);">— ${escapeHtml(att.uploaded_by || 'Dispatch')}</span></span>
+    </label>
+  `).join('');
+  openModal('modal-email-attachments');
+};
+
+window.submitEmailAttachments = async function(e) {
+  e.preventDefault();
+  const btn = document.getElementById('btn-send-attachments');
+  const bookingId = document.getElementById('email-att-booking-id').value;
+  const recipient = document.getElementById('email-att-recipient').value.trim();
+  const subject = document.getElementById('email-att-subject').value.trim();
+  const message = document.getElementById('email-att-message').value.trim();
+  const selectedIds = Array.from(document.querySelectorAll('.email-att-checkbox:checked')).map(cb => cb.value);
+  if (!selectedIds.length) { alert('Please select at least one attachment to send.'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Queuing…'; }
+  try {
+    const res = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}/attachments/email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipient, subject, message, attachment_ids: selectedIds })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not send attachments.');
+      return;
+    }
+    closeModal('modal-email-attachments');
+    showToast(`⏳ ${data.message || 'Receipt email queued (60s Retrieve window).'}`);
+    loadData();
+  } catch (err) {
+    alert('Failed to send attachments.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Send to Client ↗'; }
+  }
+};
 
 async function sendBookingConfirmationEmail(bookingId) {
   const b = App.bookings.find(x => x.id === bookingId);
@@ -1382,12 +1547,21 @@ function openEditBookingModal(bookingId) {
   document.getElementById('eb-pax').value = b.passenger_count || 1;
   document.getElementById('eb-bags').value = b.luggage_count || 0;
   document.getElementById('eb-fare').value = Number(b.fare_amount ?? 0).toFixed(2);
+  const ebPark = document.getElementById('eb-parking');
+  if (ebPark) ebPark.value = Number(b.parking_fee ?? 0).toFixed(2);
   document.getElementById('eb-waiting').value = Number(b.waiting_fee ?? 0).toFixed(2);
   document.getElementById('eb-extra-stops').value = Number(b.extra_stops_fee ?? 0).toFixed(2);
   const ebVat = document.getElementById('eb-include-vat');
   if (ebVat) ebVat.checked = Number(b.vat_amount || 0) > 0 || Number(b.fare_amount || 0) === 0;
   const ebCong = document.getElementById('eb-include-congestion');
-  if (ebCong) ebCong.checked = Number(b.congestion_charge || 0) > 0;
+  const ebCongHint = document.getElementById('eb-congestion-hint');
+  const hasExistingCong = Number(b.congestion_charge || 0) > 0;
+  const detectedCong = typeof window.isAddressInCongestionZone === 'function'
+    && [b.pickup_address, b.dropoff_address, ...bookingStops(b.stops)].some(window.isAddressInCongestionZone);
+  if (ebCong) ebCong.checked = hasExistingCong || detectedCong;
+  if (ebCongHint) {
+    ebCongHint.textContent = (!hasExistingCong && detectedCong) ? '(Auto-detected in CC zone — click Save Changes to apply)' : (detectedCong ? '(In CC zone)' : '');
+  }
   const ebSendConf = document.getElementById('eb-send-confirmation');
   if (ebSendConf) ebSendConf.checked = b.send_booking_confirmation !== 0;
   const ebSendArr = document.getElementById('eb-send-arrival-notification');
@@ -1449,6 +1623,7 @@ async function submitEditBooking(e) {
     passenger_count: parseInt(document.getElementById('eb-pax').value || 1),
     luggage_count: parseInt(document.getElementById('eb-bags').value || 0),
     fare_amount: parseFloat(document.getElementById('eb-fare').value || 165.0),
+    parking_fee: parseFloat(document.getElementById('eb-parking')?.value || 0),
     waiting_fee: document.getElementById('eb-waiting').value || '0',
     extra_stops_fee: document.getElementById('eb-extra-stops').value || '0',
     include_vat: document.getElementById('eb-include-vat') ? document.getElementById('eb-include-vat').checked : true,
@@ -2874,6 +3049,7 @@ function initForm() {
     ];
     return keywords.some(kw => text.includes(kw));
   }
+  window.isAddressInCongestionZone = isAddressInCongestionZone;
 
   function detectCongestionFromAddresses(spec) {
     const stopsList = Array.isArray(intakeStops.values()) ? intakeStops.values() : [];

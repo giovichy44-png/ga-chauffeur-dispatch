@@ -769,6 +769,7 @@ PUBLIC_PATHS = {
     "/api/driver/action",
     "/api/driver/status",
     "/api/driver/message",
+    "/api/driver/parking",
     "/favicon.ico",
     "/manifest.json",
     "/sw.js",
@@ -799,6 +800,7 @@ def is_public_request(method, path):
         "/api/driver/action",
         "/api/driver/status",
         "/api/driver/message",
+        "/api/driver/parking",
         "/favicon.ico",
         "/manifest.json",
         "/sw.js",
@@ -817,10 +819,11 @@ def is_public_request(method, path):
         "/api/driver/login",
         "/api/driver/action",
         "/api/driver/status",
-        "/api/driver/message"
+        "/api/driver/message",
+        "/api/driver/parking"
     ):
         return True
-    if path.startswith("/api/track/") or path.startswith("/api/email-track/"):
+    if path.startswith("/api/track/") or path.startswith("/api/email-track/") or path.startswith("/api/driver/attachment/"):
         return True
     if method == "POST" and clean_path == "/api/webhooks/resend":
         return True
@@ -1647,18 +1650,21 @@ def record_email_tracking_event(event_type, *, tracking_token=None, resend_email
     return payload
 
 
-def send_tracked_email(to_email, subject, html_content, text_content="", *, category="CONFIRMATION", reference="", booking_id=None, invoice_id=None, reply_to=None, pdf_attachment=None, archive_bcc=None):
+def send_tracked_email(to_email, subject, html_content, text_content="", *, category="CONFIRMATION", reference="", booking_id=None, invoice_id=None, reply_to=None, pdf_attachment=None, extra_attachments=None, archive_bcc=None):
     """Send an email with open/delivery tracking and log into email_tracking."""
     token = secrets.token_urlsafe(18)
     tracked_html = _inject_tracking_pixel(html_content, token)
     _EMAIL_TRACK_TLS.last_resend_id = None
-    ok, note = send_smtp_email(to_email, subject, tracked_html, text_content, reply_to=reply_to, pdf_attachment=pdf_attachment)
+    send_kw = {"reply_to": reply_to, "pdf_attachment": pdf_attachment}
+    if extra_attachments:
+        send_kw["extra_attachments"] = extra_attachments
+    ok, note = send_smtp_email(to_email, subject, tracked_html, text_content, **send_kw)
     resend_id = getattr(_EMAIL_TRACK_TLS, "last_resend_id", None)
     # Send archive BCC copy separately without the tracking pixel so internal views never cause false opens
     bcc_addr = str(archive_bcc or "").strip()
     if ok and bcc_addr and bcc_addr.lower() != str(to_email or "").strip().lower():
         try:
-            send_smtp_email(bcc_addr, f"[Copy] {subject}", html_content, text_content, reply_to=reply_to, pdf_attachment=pdf_attachment)
+            send_smtp_email(bcc_addr, f"[Copy] {subject}", html_content, text_content, **send_kw)
         except Exception:
             pass
     now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
@@ -1701,7 +1707,7 @@ def enqueue_undoable_email(
     to_email, subject, html_content, text_content="", *,
     category="CONFIRMATION", reference="", booking_id=None, invoice_id=None,
     confirmation_id=None, sent_email_id=None, reply_to=None,
-    pdf_attachment=None, archive_bcc=None, delay_seconds=None,
+    pdf_attachment=None, extra_attachments=None, archive_bcc=None, delay_seconds=None,
 ):
     delay = EMAIL_UNDO_WINDOW_SECONDS if delay_seconds is None else max(5, int(delay_seconds))
     qid = f"QEM-{uuid.uuid4().hex[:14]}"
@@ -1711,17 +1717,24 @@ def enqueue_undoable_email(
     if pdf_attachment:
         pdf_name = str(pdf_attachment[0])
         pdf_b64 = base64.b64encode(pdf_attachment[1]).decode("ascii")
+    att_json = None
+    if extra_attachments:
+        att_list = []
+        for att in extra_attachments:
+            fname, raw_b, mtype = att[0], att[1], (att[2] if len(att) > 2 else "application/octet-stream")
+            att_list.append({"filename": str(fname), "mime_type": str(mtype), "b64": base64.b64encode(raw_b).decode("ascii")})
+        att_json = json.dumps(att_list)
     with db.get_connection() as conn:
         conn.execute(
             """INSERT INTO queued_emails (
                    id, category, reference, booking_id, invoice_id, confirmation_id, sent_email_id,
                    recipient, subject, html_content, text_content, reply_to, archive_bcc,
-                   pdf_filename, pdf_b64, status, created_at, send_after
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)""",
+                   pdf_filename, pdf_b64, attachments_json, status, created_at, send_after
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)""",
             (
                 qid, category, str(reference or ""), booking_id, invoice_id, confirmation_id, sent_email_id,
                 str(to_email or ""), str(subject or ""), str(html_content or ""), str(text_content or ""),
-                reply_to, archive_bcc, pdf_name, pdf_b64, now_ts, send_after,
+                reply_to, archive_bcc, pdf_name, pdf_b64, att_json, now_ts, send_after,
             ),
         )
         conn.commit()
@@ -1781,6 +1794,16 @@ def process_queued_emails_once():
                 attachment = (row_data["pdf_filename"], base64.b64decode(row_data["pdf_b64"]))
             except Exception:
                 attachment = None
+        extra_atts = None
+        if row_data.get("attachments_json"):
+            try:
+                parsed = json.loads(row_data["attachments_json"])
+                extra_atts = [
+                    (a["filename"], base64.b64decode(a["b64"]), a.get("mime_type") or "application/octet-stream")
+                    for a in parsed if a.get("filename") and a.get("b64")
+                ]
+            except Exception:
+                extra_atts = None
         ok, note = send_tracked_email(
             row_data["recipient"], row_data["subject"], row_data["html_content"], row_data["text_content"],
             category=row_data.get("category") or "CONFIRMATION",
@@ -1789,6 +1812,7 @@ def process_queued_emails_once():
             invoice_id=row_data.get("invoice_id"),
             reply_to=row_data.get("reply_to"),
             pdf_attachment=attachment,
+            extra_attachments=extra_atts,
             archive_bcc=row_data.get("archive_bcc"),
         )
         track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
@@ -1879,6 +1903,158 @@ def retrieve_queued_email(target_id, actor=None):
         "reference": item.get("reference"),
         "message": f"Email to {item.get('recipient')} retrieved before leaving the server — the customer will NOT receive it.",
     }, 200
+
+
+ALLOWED_ATTACHMENT_MIMES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "application/pdf": ".pdf",
+}
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+
+
+def resolve_booking_id(conn, booking_ref):
+    ref = str(booking_ref or "").strip()
+    if not ref:
+        return None
+    row = conn.execute("SELECT id FROM bookings WHERE id = ? OR confirmation_code = ? LIMIT 1", (ref, ref)).fetchone()
+    return row["id"] if row else None
+
+
+def list_booking_attachments_by_booking(conn):
+    grouped = {}
+    try:
+        rows = conn.execute(
+            """SELECT id, booking_id, chauffeur_id, uploaded_by, category, filename,
+                      mime_type, amount, notes, created_at
+               FROM booking_attachments
+               ORDER BY created_at DESC, id DESC"""
+        ).fetchall()
+        for r in rows:
+            d = dict(r)
+            grouped.setdefault(d["booking_id"], []).append(d)
+    except Exception:
+        pass
+    return grouped
+
+
+def list_booking_attachments_meta(conn, booking_id):
+    try:
+        rows = conn.execute(
+            """SELECT id, booking_id, chauffeur_id, uploaded_by, category, filename,
+                      mime_type, amount, notes, created_at
+               FROM booking_attachments
+               WHERE booking_id = ?
+               ORDER BY created_at DESC, id DESC""",
+            (booking_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+def save_booking_attachment_record(
+    conn, booking_id, *, filename, mime_type, file_b64,
+    uploaded_by="DISPATCH", chauffeur_id=None, category="PARKING_RECEIPT",
+    amount=None, notes=""
+):
+    raw_b64 = str(file_b64 or "").strip()
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        header, raw_b64 = raw_b64.split(",", 1)
+        if not mime_type:
+            m = re.match(r"data:([^;]+);base64", header, re.I)
+            if m:
+                mime_type = m.group(1)
+    mime = str(mime_type or "image/jpeg").strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    if mime not in ALLOWED_ATTACHMENT_MIMES:
+        raise ValueError("Unsupported file type. Please upload a JPG, PNG, WEBP, HEIC photo or PDF.")
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=False)
+    except Exception:
+        raise ValueError("Invalid attachment file encoding.")
+    if not raw_bytes:
+        raise ValueError("Attachment file is empty.")
+    if len(raw_bytes) > MAX_ATTACHMENT_BYTES:
+        raise ValueError("Attachment file exceeds the 5 MB limit.")
+    clean_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(str(filename or "").strip()))[:120]
+    if not clean_name or clean_name in (".", ".."):
+        clean_name = f"parking_receipt{ALLOWED_ATTACHMENT_MIMES[mime]}"
+    att_id = f"ATT-{uuid.uuid4().hex[:14]}"
+    now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+    amt_val = None
+    if amount not in (None, ""):
+        amt_val = round(max(0.0, float(amount)), 2)
+    conn.execute(
+        """INSERT INTO booking_attachments (
+               id, booking_id, chauffeur_id, uploaded_by, category, filename,
+               mime_type, file_data, amount, notes, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            att_id, booking_id, chauffeur_id, str(uploaded_by or "DISPATCH")[:80],
+            str(category or "PARKING_RECEIPT")[:40], clean_name, mime,
+            base64.b64encode(raw_bytes).decode("ascii"), amt_val, str(notes or "")[:500], now_str,
+        ),
+    )
+    return {
+        "id": att_id, "booking_id": booking_id, "chauffeur_id": chauffeur_id,
+        "uploaded_by": str(uploaded_by or "DISPATCH")[:80],
+        "category": str(category or "PARKING_RECEIPT")[:40],
+        "filename": clean_name, "mime_type": mime, "amount": amt_val,
+        "notes": str(notes or "")[:500], "created_at": now_str,
+    }
+
+
+def apply_parking_fee_update(conn, booking_id, parking_fee, *, actor_label, notes=""):
+    row = conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+    if not row:
+        raise ValueError("Booking not found.")
+    bk = dict(row)
+    new_parking = round(max(0.0, float(parking_fee)), 2)
+    old_parking = round(float(bk.get("parking_fee") or 0.0), 2)
+    net_fare = float(bk.get("fare_amount") or 0.0)
+    dropoff_fee = float(bk.get("dropoff_fee") or 0.0)
+    waiting_fee = float(bk.get("waiting_fee") or 0.0)
+    extra_stops_fee = float(bk.get("extra_stops_fee") or 0.0)
+    congestion_charge = float(bk.get("congestion_charge") or 0.0)
+    include_vat = bool(float(bk.get("vat_amount") or 0.0) > 0)
+    taxable = net_fare + new_parking + dropoff_fee + waiting_fee + extra_stops_fee
+    vat_amount = round(taxable * 0.20, 2) if include_vat else 0.0
+    total_fare = round(taxable + vat_amount + congestion_charge, 2)
+    now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute(
+        """UPDATE bookings SET parking_fee = ?, vat_amount = ?, total_fare = ?, updated_at = ?
+           WHERE id = ?""",
+        (new_parking, vat_amount, total_fare, now_str, booking_id),
+    )
+    detail = f"Parking charge updated £{old_parking:.2f} -> £{new_parking:.2f} (New total £{total_fare:.2f})."
+    if notes:
+        detail += f" Notes: {notes}"
+    conn.execute(
+        """INSERT INTO action_logs (booking_id, chauffeur_id, action, actor, details, timestamp)
+           VALUES (?, ?, 'PARKING_UPDATED', ?, ?, ?)""",
+        (booking_id, bk.get("chauffeur_id"), actor_label, detail, now_str),
+    )
+    updated = dict(conn.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone())
+    try:
+        dispatch_invoices.sync_booking_invoice(conn, updated)
+    except Exception:
+        pass
+    try:
+        corp_links = conn.execute(
+            "SELECT DISTINCT invoice_id FROM corporate_invoice_bookings WHERE booking_id = ?",
+            (booking_id,),
+        ).fetchall()
+        for cl in corp_links:
+            dispatch_invoices.refresh_corporate_invoice(conn, cl["invoice_id"])
+    except Exception:
+        pass
+    return updated
 
 
 def poll_resend_email_statuses():
@@ -2025,13 +2201,19 @@ def fetch_unified_email_log(conn, limit=2000):
     return rows[:limit]
 
 
-def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=None, *, pdf_attachment=None, bcc=None):
+def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=None, *, pdf_attachment=None, extra_attachments=None, bcc=None):
     res_key = get_configured_resend_key()
     from_addr = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
     last_error = ""
     bcc_addr = str(bcc or "").strip()
     if bcc_addr and bcc_addr.lower() == str(to_email or "").strip().lower():
         bcc_addr = ""
+    all_attachments = []
+    if pdf_attachment:
+        all_attachments.append((pdf_attachment[0], pdf_attachment[1], "application/pdf"))
+    if extra_attachments:
+        for att in extra_attachments:
+            all_attachments.append((att[0], att[1], att[2] if len(att) > 2 else "application/octet-stream"))
 
     # 1. Resend API delivery if RESEND_API_KEY is configured
     if res_key:
@@ -2047,10 +2229,11 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
                 req_data["bcc"] = [bcc_addr]
             if reply_to:
                 req_data["reply_to"] = reply_to
-            if pdf_attachment:
-                filename, pdf = pdf_attachment
-                req_data["attachments"] = [{"filename": filename, "content": base64.b64encode(pdf).decode("ascii"),
-                                            "content_type": "application/pdf"}]
+            if all_attachments:
+                req_data["attachments"] = [
+                    {"filename": fn, "content": base64.b64encode(raw).decode("ascii"), "content_type": mt}
+                    for fn, raw, mt in all_attachments
+                ]
             req = urllib.request.Request(
                 "https://api.resend.com/emails",
                 data=json.dumps(req_data).encode("utf-8"),
@@ -2082,13 +2265,14 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
     if smtp_host and smtp_user and smtp_pass:
         try:
             alternatives = MIMEMultipart("alternative")
-            msg = MIMEMultipart("mixed") if pdf_attachment else alternatives
-            if pdf_attachment:
+            msg = MIMEMultipart("mixed") if all_attachments else alternatives
+            if all_attachments:
                 msg.attach(alternatives)
-                filename, pdf = pdf_attachment
-                part = MIMEApplication(pdf, _subtype="pdf")
-                part.add_header("Content-Disposition", "attachment", filename=filename)
-                msg.attach(part)
+                for fn, raw, mt in all_attachments:
+                    subtype = mt.split("/", 1)[1] if "/" in str(mt) else "octet-stream"
+                    part = MIMEApplication(raw, _subtype=subtype)
+                    part.add_header("Content-Disposition", "attachment", filename=fn)
+                    msg.attach(part)
             msg["Subject"] = subject
             msg["From"] = f"{COMPANY_NAME} <{from_addr}>"
             msg["To"] = to_email
@@ -3260,6 +3444,24 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.handle_booking_confirmation_pdf(confirmation_pdf[1])
             return
 
+        att_match = re.fullmatch(r"/api/booking-attachments/([^/]+)", path)
+        if att_match:
+            self.handle_serve_booking_attachment(att_match[1], query, require_driver=False)
+            return
+
+        drv_att_match = re.fullmatch(r"/api/driver/attachment/([^/]+)", path)
+        if drv_att_match:
+            self.handle_serve_booking_attachment(drv_att_match[1], query, require_driver=True)
+            return
+
+        bk_atts_match = re.fullmatch(r"/api/bookings/([^/]+)/attachments", path)
+        if bk_atts_match:
+            with db.get_connection() as conn:
+                real_bid = resolve_booking_id(conn, bk_atts_match[1])
+                atts = list_booking_attachments_meta(conn, real_bid) if real_bid else []
+            self.send_json({"attachments": atts})
+            return
+
         if path.startswith("/api/bookings/"):
             booking_id = path.split("/")[3]
             self.handle_get_booking(booking_id)
@@ -3702,6 +3904,10 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/driver/job-vehicle":
             self.handle_driver_job_vehicle(payload)
+            return
+
+        if path == "/api/driver/parking":
+            self.handle_driver_parking(payload)
             return
 
         if path == "/api/driver/location":
@@ -4296,6 +4502,21 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.handle_reinstate_booking(booking_id, payload)
             return
 
+        bk_att_upload = re.fullmatch(r"/api/bookings/([^/]+)/attachments", path)
+        if bk_att_upload:
+            self.handle_upload_booking_attachment(bk_att_upload[1], payload)
+            return
+
+        bk_att_email = re.fullmatch(r"/api/bookings/([^/]+)/attachments/email", path)
+        if bk_att_email:
+            self.handle_email_booking_attachments(bk_att_email[1], payload)
+            return
+
+        att_del = re.fullmatch(r"/api/booking-attachments/([^/]+)/delete", path)
+        if att_del:
+            self.handle_delete_booking_attachment(att_del[1])
+            return
+
         if path == "/api/bookings/clear-all":
             self.send_json({"error": "Bookings and history cannot be cleared."}, 409)
             return
@@ -4520,6 +4741,9 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             ORDER BY b.created_at DESC
         """)
         bookings = [dict(r) for r in cursor.fetchall()]
+        atts_by_booking = list_booking_attachments_by_booking(conn)
+        for bk in bookings:
+            bk["attachments"] = atts_by_booking.get(bk["id"], [])
 
         cursor.execute("SELECT * FROM chauffeurs WHERE archived_at IS NULL ORDER BY id ASC")
         chauffeurs = [{key: row[key] for key in row.keys() if key != "photo_jpeg"} for row in cursor.fetchall()]
@@ -6309,6 +6533,266 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "message": f"Booking {booking['confirmation_code']} reinstated to {restored_status}.{invoice_note}",
         })
 
+    def handle_serve_booking_attachment(self, att_id, query, *, require_driver=False):
+        with db.get_connection() as conn:
+            row = conn.execute("SELECT * FROM booking_attachments WHERE id = ?", (att_id,)).fetchone()
+            if not row:
+                self.send_json({"error": "Attachment not found."}, 404)
+                return
+            att = dict(row)
+            if require_driver:
+                token = (query.get("token") or [""])[0].strip()
+                ch = conn.execute("SELECT id FROM chauffeurs WHERE driver_token = ? AND archived_at IS NULL", (token,)).fetchone() if token else None
+                bk = conn.execute("SELECT chauffeur_id FROM bookings WHERE id = ?", (att["booking_id"],)).fetchone()
+                if not ch or not bk or bk["chauffeur_id"] != ch["id"]:
+                    self.send_json({"error": "Unauthorized"}, 401)
+                    return
+        try:
+            raw = base64.b64decode(att["file_data"])
+        except Exception:
+            self.send_json({"error": "Corrupted attachment."}, 500)
+            return
+        download = (query.get("download") or [""])[0] in ("1", "true", "yes")
+        disp = "attachment" if download else "inline"
+        self.send_response(200)
+        self.send_header("Content-Type", att.get("mime_type") or "application/octet-stream")
+        self.send_header("Content-Disposition", f'{disp}; filename="{att.get("filename") or "receipt"}"')
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "private, max-age=300")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def handle_driver_parking(self, payload):
+        if not isinstance(payload, dict):
+            self.send_json({"error": "Invalid request."}, 400)
+            return
+        token = str(payload.get("token") or "").strip()
+        booking_id = str(payload.get("booking_id") or "").strip()
+        if not token or not booking_id:
+            self.send_json({"error": "Missing driver token or booking ID."}, 400)
+            return
+        with db.get_connection() as conn:
+            ch_row = conn.execute("SELECT * FROM chauffeurs WHERE driver_token = ? AND archived_at IS NULL", (token,)).fetchone()
+            if not ch_row:
+                self.send_json({"error": "Invalid driver token."}, 401)
+                return
+            ch = dict(ch_row)
+            real_id = resolve_booking_id(conn, booking_id)
+            bk_row = conn.execute("SELECT * FROM bookings WHERE id = ?", (real_id,)).fetchone() if real_id else None
+            if not bk_row or bk_row["chauffeur_id"] != ch["id"]:
+                self.send_json({"error": "This booking is not assigned to you."}, 403)
+                return
+            bk = dict(bk_row)
+            notes = str(payload.get("notes") or "").strip()[:500]
+            parking_val = payload.get("parking_fee")
+            updated_bk = bk
+            if parking_val not in (None, ""):
+                try:
+                    updated_bk = apply_parking_fee_update(
+                        conn, real_id, float(parking_val),
+                        actor_label=f"Chauffeur {ch['name']}", notes=notes
+                    )
+                except (ValueError, TypeError) as err:
+                    self.send_json({"error": f"Invalid parking amount: {err}"}, 400)
+                    return
+            saved_att = None
+            file_b64 = payload.get("file_data") or payload.get("receipt_data")
+            if file_b64:
+                try:
+                    saved_att = save_booking_attachment_record(
+                        conn, real_id,
+                        filename=payload.get("filename") or f"parking_{bk['confirmation_code']}.jpg",
+                        mime_type=payload.get("mime_type") or "image/jpeg",
+                        file_b64=file_b64,
+                        uploaded_by=f"Chauffeur {ch['name']}",
+                        chauffeur_id=ch["id"],
+                        category="PARKING_RECEIPT",
+                        amount=float(parking_val) if parking_val not in (None, "") else None,
+                        notes=notes,
+                    )
+                except ValueError as err:
+                    conn.rollback()
+                    self.send_json({"error": str(err)}, 400)
+                    return
+                now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+                conn.execute(
+                    """INSERT INTO action_logs (booking_id, chauffeur_id, action, actor, details, timestamp)
+                       VALUES (?, ?, 'RECEIPT_UPLOADED', ?, ?, ?)""",
+                    (real_id, ch["id"], f"Chauffeur {ch['name']}",
+                     f"Uploaded parking receipt {saved_att['filename']}" + (f" (£{saved_att['amount']:.2f})" if saved_att.get("amount") is not None else ""),
+                     now_str),
+                )
+            conn.commit()
+            atts = list_booking_attachments_meta(conn, real_id)
+        broadcast_event("booking_updated", {
+            "booking_id": real_id,
+            "confirmation_code": bk["confirmation_code"],
+            "parking_fee": updated_bk.get("parking_fee", 0.0),
+            "receipt_uploaded": bool(saved_att),
+            "message": f"Chauffeur {ch['name']} updated parking (£{float(updated_bk.get('parking_fee') or 0):.2f})" + (" & uploaded receipt" if saved_att else "") + f" on {bk['confirmation_code']}",
+        })
+        self.send_json({
+            "success": True,
+            "booking_id": real_id,
+            "parking_fee": updated_bk.get("parking_fee", 0.0),
+            "total_fare": updated_bk.get("total_fare", 0.0),
+            "attachment": saved_att,
+            "attachments": atts,
+        })
+
+    def handle_upload_booking_attachment(self, booking_id, payload):
+        if not isinstance(payload, dict):
+            self.send_json({"error": "Invalid attachment payload."}, 400)
+            return
+        actor = self.current_dispatch_user()
+        actor_label = actor.get("display_name") or actor.get("username") if isinstance(actor, dict) else "Dispatch"
+        with db.get_connection() as conn:
+            real_id = resolve_booking_id(conn, booking_id)
+            bk_row = conn.execute("SELECT * FROM bookings WHERE id = ?", (real_id,)).fetchone() if real_id else None
+            if not bk_row:
+                self.send_json({"error": "Booking not found."}, 404)
+                return
+            bk = dict(bk_row)
+            notes = str(payload.get("notes") or "").strip()[:500]
+            amount_val = payload.get("amount")
+            try:
+                saved_att = save_booking_attachment_record(
+                    conn, real_id,
+                    filename=payload.get("filename") or f"attachment_{bk['confirmation_code']}.jpg",
+                    mime_type=payload.get("mime_type") or "image/jpeg",
+                    file_b64=payload.get("file_data") or "",
+                    uploaded_by=str(actor_label or "Dispatch"),
+                    category=payload.get("category") or "PARKING_RECEIPT",
+                    amount=amount_val,
+                    notes=notes,
+                )
+            except ValueError as err:
+                self.send_json({"error": str(err)}, 400)
+                return
+            updated_bk = bk
+            if payload.get("update_parking_fee") and amount_val not in (None, ""):
+                updated_bk = apply_parking_fee_update(
+                    conn, real_id, float(amount_val),
+                    actor_label=str(actor_label or "Dispatch"), notes=notes
+                )
+            now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                """INSERT INTO action_logs (booking_id, chauffeur_id, action, actor, details, timestamp)
+                   VALUES (?, ?, 'ATTACHMENT_ADDED', ?, ?, ?)""",
+                (real_id, bk.get("chauffeur_id"), str(actor_label or "Dispatch"),
+                 f"Attached {saved_att['filename']} to {bk['confirmation_code']}", now_str),
+            )
+            conn.commit()
+            atts = list_booking_attachments_meta(conn, real_id)
+        broadcast_event("booking_updated", {"booking_id": real_id, "attachment_added": True})
+        self.send_json({"success": True, "attachment": saved_att, "attachments": atts, "parking_fee": updated_bk.get("parking_fee", 0.0)}, 201)
+
+    def handle_delete_booking_attachment(self, att_id):
+        with db.get_connection() as conn:
+            row = conn.execute("SELECT id, booking_id, filename FROM booking_attachments WHERE id = ?", (att_id,)).fetchone()
+            if not row:
+                self.send_json({"error": "Attachment not found."}, 404)
+                return
+            conn.execute("DELETE FROM booking_attachments WHERE id = ?", (att_id,))
+            conn.commit()
+            atts = list_booking_attachments_meta(conn, row["booking_id"])
+        broadcast_event("booking_updated", {"booking_id": row["booking_id"], "attachment_deleted": True})
+        self.send_json({"success": True, "deleted_id": att_id, "attachments": atts})
+
+    def handle_email_booking_attachments(self, booking_id, payload):
+        if not isinstance(payload, dict):
+            self.send_json({"error": "Invalid request."}, 400)
+            return
+        with db.get_connection() as conn:
+            real_id = resolve_booking_id(conn, booking_id)
+            bk_row = conn.execute("SELECT * FROM bookings WHERE id = ?", (real_id,)).fetchone() if real_id else None
+            if not bk_row:
+                self.send_json({"error": "Booking not found."}, 404)
+                return
+            bk = dict(bk_row)
+            recipient = str(payload.get("recipient") or bk.get("customer_email") or "").strip()
+            if not recipient or "@" not in recipient:
+                self.send_json({"error": "Please enter a valid client email address."}, 400)
+                return
+            att_ids = payload.get("attachment_ids")
+            if isinstance(att_ids, list) and att_ids:
+                placeholders = ",".join("?" for _ in att_ids)
+                rows = conn.execute(
+                    f"SELECT * FROM booking_attachments WHERE booking_id = ? AND id IN ({placeholders}) ORDER BY created_at ASC",
+                    (real_id, *[str(x) for x in att_ids]),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM booking_attachments WHERE booking_id = ? ORDER BY created_at ASC",
+                    (real_id,),
+                ).fetchall()
+            if not rows:
+                self.send_json({"error": "No attachments selected for this booking."}, 400)
+                return
+            extra_atts = []
+            filenames = []
+            for r in rows:
+                extra_atts.append((r["filename"], base64.b64decode(r["file_data"]), r["mime_type"] or "application/octet-stream"))
+                filenames.append(r["filename"])
+            code = bk.get("confirmation_code") or real_id
+            subject = str(payload.get("subject") or f"Parking Receipt & Attachments: {code} - {COMPANY_NAME}").strip()[:200]
+            custom_msg = str(payload.get("message") or "").strip()
+            default_note = (
+                f"Please find attached the parking receipt / ticket document(s) for your chauffeur booking {code} "
+                f"({bk.get('pickup_datetime') or ''}, {bk.get('pickup_address') or ''} → {bk.get('dropoff_address') or ''})."
+            )
+            body_note = custom_msg or default_note
+            parking_line = f"Recorded Parking Charge: £{float(bk.get('parking_fee') or 0.0):.2f}\n" if float(bk.get("parking_fee") or 0.0) > 0 else ""
+            text_body = (
+                f"Dear {bk.get('customer_name') or 'Client'},\n\n"
+                f"{body_note}\n\n"
+                f"Booking Reference: {code}\n"
+                f"{parking_line}"
+                f"Attached File(s): {', '.join(filenames)}\n\n"
+                f"Kind regards,\n{COMPANY_NAME}\n{COMPANY_PHONE} | enquiries@gachauffeurs.co.uk"
+            )
+            safe_note_html = html.escape(body_note).replace("\n", "<br>")
+            html_body = (
+                f"<div style='font-family:Georgia,serif;color:#111827;max-width:600px;margin:0 auto;padding:24px;'>"
+                f"<h2 style='margin:0 0 12px;color:#121715;border-bottom:2px solid #c9b894;padding-bottom:8px;'>{COMPANY_NAME}</h2>"
+                f"<p>Dear {html.escape(str(bk.get('customer_name') or 'Client'))},</p>"
+                f"<p>{safe_note_html}</p>"
+                f"<div style='background:#f8f7f3;border:1px solid #e5dec9;border-radius:6px;padding:12px 14px;margin:16px 0;font-size:13px;'>"
+                f"<strong>Booking Reference:</strong> {html.escape(str(code))}<br>"
+                + (f"<strong>Recorded Parking Charge:</strong> £{float(bk.get('parking_fee') or 0.0):.2f}<br>" if float(bk.get("parking_fee") or 0.0) > 0 else "")
+                + f"<strong>Attached File(s):</strong> {html.escape(', '.join(filenames))}</div>"
+                f"<p style='font-size:13px;color:#4b5563;'>Kind regards,<br><strong>{COMPANY_NAME}</strong><br>{COMPANY_PHONE} · enquiries@gachauffeurs.co.uk</p>"
+                f"</div>"
+            )
+            cnf_id = f"CNF-{uuid.uuid4().hex[:10]}"
+            now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+            conn.execute(
+                """INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
+                   VALUES (?, ?, 'EMAIL', ?, ?, ?, 'QUEUED', ?)""",
+                (cnf_id, real_id, recipient, subject, text_body, now_str),
+            )
+            conn.commit()
+        qmeta = enqueue_undoable_email(
+            recipient, subject, html_body, text_body,
+            category="RECEIPT", reference=code, booking_id=real_id,
+            confirmation_id=cnf_id, extra_attachments=extra_atts,
+            archive_bcc="enquiries@gachauffeurs.co.uk",
+        )
+        broadcast_event("email_status_update", {
+            "queue_id": qmeta["queue_id"], "event": "QUEUED", "reference": code,
+            "recipient": recipient, "message": f"Receipt email {code} queued (60s undo window).",
+        })
+        self.send_json({
+            "success": True,
+            "queued": True,
+            "queue_id": qmeta["queue_id"],
+            "send_after": qmeta["send_after"],
+            "delay_seconds": qmeta["delay_seconds"],
+            "recipient": recipient,
+            "attachments_sent": filenames,
+            "message": f"Receipt email with {len(filenames)} attachment(s) queued to {recipient} (60s Retrieve window).",
+        })
+
     def handle_serve_manage_booking_page(self):
         html = """<!DOCTYPE html>
 <html lang="en">
@@ -7605,12 +8089,16 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                    pickup_address, pickup_unit, dropoff_address, dropoff_unit,
                    pickup_datetime, flight_number, passenger_count, luggage_count,
                    special_requests, hours_booked, service_type, stops, pending_amendment, status, vehicle_class,
+                   parking_fee,
                    COALESCE(assigned_vehicle_model, ?) AS vehicle_model,
                    COALESCE(assigned_vehicle_plate, ?) AS license_plate
             FROM bookings
             WHERE chauffeur_id = ? AND status NOT IN ('COMPLETED', 'CANCELLED', 'DELETED')
             ORDER BY pickup_datetime ASC
         """, (ch["vehicle_model"], ch["license_plate"], ch["id"])).fetchall()]
+        atts_by_booking = list_booking_attachments_by_booking(conn)
+        for j in jobs:
+            j["attachments"] = atts_by_booking.get(j["id"], [])
         messages = [dict(r) for r in reversed(cursor.execute("""
             SELECT * FROM driver_messages
             WHERE chauffeur_id = ?1 AND (
