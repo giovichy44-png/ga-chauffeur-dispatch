@@ -4,7 +4,9 @@ from datetime import date, datetime
 from io import BytesIO
 from html import escape
 import json
+import math
 import os
+import re
 import ssl
 import urllib.parse
 import urllib.request
@@ -18,6 +20,7 @@ from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Tabl
 from booking_pdf import ASSETS, GOLD, INK, PAPER
 import dispatch_invoices
 import journey_stops
+import extra_stops_pricing
 
 
 def _period_bounds(period, year=None, quarter=None, month=None, half=None):
@@ -340,6 +343,300 @@ def search_jobs_report(conn, query=""):
     return result
 
 
+_ROUTE_CACHE = {}
+_REV_GEO_CACHE = {}
+_GPS_IN_TEXT_RE = re.compile(
+    r"(?:First GPS fix after departure|GPS)\s*:\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)",
+    re.IGNORECASE,
+)
+
+
+def _ssl_ctx():
+    if os.path.exists("/etc/ssl/cert.pem"):
+        return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+    return ssl.create_default_context()
+
+
+def _parse_iso_dt(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(raw[:19], fmt)
+            except ValueError:
+                continue
+    return None
+
+
+def _fmt_duration(minutes):
+    if minutes is None:
+        return "—"
+    total = max(0, int(round(float(minutes))))
+    hrs, mins = divmod(total, 60)
+    if hrs and mins:
+        return f"{hrs} hr {mins} min" if hrs == 1 else f"{hrs} hrs {mins} mins"
+    if hrs:
+        return f"{hrs} hr" if hrs == 1 else f"{hrs} hrs"
+    return f"{mins} min" if mins == 1 else f"{mins} mins"
+
+
+def _fmt_hhmm(value):
+    dt = _parse_iso_dt(value)
+    if not dt:
+        return ""
+    return dt.strftime("%H:%M")
+
+
+def _reverse_geocode_cached(lat, lng, server_key=""):
+    key = (round(float(lat), 4), round(float(lng), 4))
+    if key in _REV_GEO_CACHE:
+        return _REV_GEO_CACHE[key]
+    label = f"{float(lat):.5f}, {float(lng):.5f}"
+    if server_key:
+        try:
+            url = "https://maps.googleapis.com/maps/api/geocode/json?" + urllib.parse.urlencode(
+                {"latlng": f"{lat:.6f},{lng:.6f}", "key": server_key}
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "GAChauffeurs-Dispatch/1.0"})
+            with urllib.request.urlopen(req, timeout=6, context=_ssl_ctx()) as resp:
+                data = json.load(resp)
+            if data.get("status") == "OK" and data.get("results"):
+                label = data["results"][0].get("formatted_address") or label
+        except Exception:
+            pass
+    _REV_GEO_CACHE[key] = label
+    return label
+
+
+def _compute_road_route(points, server_key=""):
+    """Compute a driving road polyline, distance (mi), duration (min), and main road name via Google Routes API v2."""
+    if not points or len(points) < 2:
+        return None
+    cache_key = tuple((round(float(p[0]), 4), round(float(p[1]), 4)) for p in points)
+    if cache_key in _ROUTE_CACHE:
+        return _ROUTE_CACHE[cache_key]
+
+    result = None
+    if server_key:
+        try:
+            def wp(pt):
+                return {"location": {"latLng": {"latitude": float(pt[0]), "longitude": float(pt[1])}}}
+
+            body = {
+                "origin": wp(points[0]),
+                "destination": wp(points[-1]),
+                "travelMode": "DRIVE",
+                "routingPreference": "TRAFFIC_UNAWARE",
+                "polylineEncoding": "GEO_JSON_LINESTRING",
+            }
+            if len(points) > 2:
+                body["intermediates"] = [wp(p) for p in points[1:-1][:20]]
+            req = urllib.request.Request(
+                "https://routes.googleapis.com/directions/v2:computeRoutes",
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": server_key,
+                    "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.description,routes.polyline.geoJsonLinestring",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10, context=_ssl_ctx()) as resp:
+                data = json.load(resp)
+            routes = data.get("routes") or []
+            if routes:
+                r0 = routes[0]
+                coords = (r0.get("polyline") or {}).get("geoJsonLinestring", {}).get("coordinates") or []
+                path = [{"lat": float(c[1]), "lng": float(c[0])} for c in coords if len(c) >= 2]
+                miles = round(float(r0.get("distanceMeters", 0)) / 1609.344, 2)
+                mins = round(float(str(r0.get("duration", "0s")).rstrip("s") or 0) / 60.0, 1)
+                desc = str(r0.get("description") or "").strip()
+                if len(path) >= 2:
+                    result = {"path": path, "distance_miles": miles, "estimated_minutes": mins, "road_summary": desc, "source": "google_routes"}
+        except Exception:
+            result = None
+
+    if result is None:
+        # Fallback: compute crow-flies * 1.32 road estimate with waypoint path
+        crow = 0.0
+        for a, b in zip(points, points[1:]):
+            crow += extra_stops_pricing.haversine_miles(a[0], a[1], b[0], b[1]) or 0.0
+        result = {
+            "path": [{"lat": float(p[0]), "lng": float(p[1])} for p in points],
+            "distance_miles": round(crow * 1.32, 2),
+            "estimated_minutes": round(crow * 1.32 * 2.8, 1),
+            "road_summary": "",
+            "source": "estimated",
+        }
+    if len(_ROUTE_CACHE) > 250:
+        _ROUTE_CACHE.clear()
+    _ROUTE_CACHE[cache_key] = result
+    return result
+
+
+def _track_distance_miles(path):
+    total = 0.0
+    for a, b in zip(path, path[1:]):
+        seg = extra_stops_pricing.haversine_miles(a["lat"], a["lng"], b["lat"], b["lng"]) or 0.0
+        if 0.002 <= seg <= 25.0:
+            total += seg
+    return round(total, 2)
+
+
+def _build_route_tracking(booking, actions, gps_track, stops, server_key=""):
+    """Build complete two-leg tracking summary (Approach to Pickup + Passenger A->B) with road polylines & timings."""
+    by_action = {}
+    for a in actions:
+        act = str(a.get("action") or "").upper()
+        if act == "EN_ROUTE_PICKUP" and act not in by_action:
+            by_action[act] = a
+        else:
+            by_action[act] = a
+
+    en_route = by_action.get("EN_ROUTE_PICKUP")
+    arrived = by_action.get("ARRIVED")
+    on_board = by_action.get("ON_BOARD")
+    dropped = by_action.get("DROPPED_OFF") or by_action.get("COMPLETED")
+
+    pt_pickup = (float(booking["pickup_lat"]), float(booking["pickup_lng"])) if booking.get("pickup_lat") and booking.get("pickup_lng") else None
+    pt_dropoff = (float(booking["dropoff_lat"]), float(booking["dropoff_lng"])) if booking.get("dropoff_lat") and booking.get("dropoff_lng") else None
+
+    def act_pt(act_row):
+        if act_row and act_row.get("lat") is not None and act_row.get("lng") is not None:
+            return (float(act_row["lat"]), float(act_row["lng"]))
+        return None
+
+    def diff_minutes(a_row, b_row):
+        if not a_row or not b_row:
+            return None
+        t0, t1 = _parse_iso_dt(a_row.get("timestamp")), _parse_iso_dt(b_row.get("timestamp"))
+        if not t0 or not t1:
+            return None
+        if (t0.tzinfo is None) != (t1.tzinfo is None):
+            t0, t1 = t0.replace(tzinfo=None), t1.replace(tzinfo=None)
+        return round(max(0.0, (t1 - t0).total_seconds() / 60.0), 1)
+
+    en_route_bc = [
+        {"lat": float(p["latitude"]), "lng": float(p["longitude"])}
+        for p in (gps_track or [])
+        if str(p.get("status") or "").upper() == "EN_ROUTE"
+    ]
+    pob_bc = [
+        {"lat": float(p["latitude"]), "lng": float(p["longitude"])}
+        for p in (gps_track or [])
+        if str(p.get("status") or "").upper() in ("ON_BOARD", "NEXT_STOP", "DROPPED_OFF", "COMPLETED")
+    ]
+
+    # LEG 1: Approach to Pickup (Chauffeur Departure -> Pickup A)
+    approach_leg = None
+    start_pt = act_pt(en_route) or ((en_route_bc[0]["lat"], en_route_bc[0]["lng"]) if en_route_bc else None)
+    arrive_pt = act_pt(arrived) or pt_pickup
+    if start_pt and arrive_pt:
+        start_addr = _reverse_geocode_cached(start_pt[0], start_pt[1], server_key=server_key)
+        actual_min = diff_minutes(en_route, arrived)
+        if len(en_route_bc) >= 2:
+            path = en_route_bc
+            dist_mi = _track_distance_miles(path)
+            road_summary = "Recorded Live GPS Track"
+            source = "gps_breadcrumbs"
+        else:
+            r1 = _compute_road_route([start_pt, arrive_pt], server_key=server_key)
+            path = r1["path"] if r1 else [{"lat": start_pt[0], "lng": start_pt[1]}, {"lat": arrive_pt[0], "lng": arrive_pt[1]}]
+            dist_mi = r1["distance_miles"] if r1 else 0.0
+            road_summary = (f"via {r1['road_summary']}" if r1 and r1.get("road_summary") else "Road route from recorded GPS pins")
+            source = r1["source"] if r1 else "estimated"
+        approach_leg = {
+            "label": "Leg 1 · Chauffeur Approach to Pickup",
+            "from_label": start_addr,
+            "to_label": booking.get("pickup_address") or "Pickup",
+            "start_point": {"lat": start_pt[0], "lng": start_pt[1]},
+            "end_point": {"lat": arrive_pt[0], "lng": arrive_pt[1]},
+            "started_at": en_route.get("timestamp") if en_route else "",
+            "ended_at": arrived.get("timestamp") if arrived else "",
+            "started_hhmm": _fmt_hhmm(en_route.get("timestamp")) if en_route else "",
+            "ended_hhmm": _fmt_hhmm(arrived.get("timestamp")) if arrived else "",
+            "duration_minutes": actual_min,
+            "duration_label": _fmt_duration(actual_min),
+            "distance_miles": dist_mi,
+            "road_summary": road_summary,
+            "source": source,
+            "path": path,
+        }
+
+    # PICKUP WAIT: Arrived -> Passenger On Board
+    wait_min = diff_minutes(arrived, on_board)
+    pickup_wait = None
+    if wait_min is not None:
+        pickup_wait = {
+            "label": "Waiting Time at Pickup",
+            "started_hhmm": _fmt_hhmm(arrived.get("timestamp")),
+            "ended_hhmm": _fmt_hhmm(on_board.get("timestamp")),
+            "duration_minutes": wait_min,
+            "duration_label": _fmt_duration(wait_min),
+        }
+
+    # LEG 2: Passenger Journey (Pickup A -> Stops -> Drop-off B)
+    journey_leg = None
+    pob_pt = act_pt(on_board) or pt_pickup
+    drop_pt = act_pt(dropped) or pt_dropoff
+    if pob_pt and drop_pt:
+        actual_min = diff_minutes(on_board, dropped)
+        if len(pob_bc) >= 2:
+            path = pob_bc
+            dist_mi = _track_distance_miles(path)
+            road_summary = "Recorded Live GPS Track"
+            source = "gps_breadcrumbs"
+        else:
+            waypoints = [pob_pt]
+            for s in (stops or []):
+                s_pt = extra_stops_pricing._approx_coords(s, server_key)
+                if s_pt:
+                    waypoints.append(s_pt)
+            waypoints.append(drop_pt)
+            r2 = _compute_road_route(waypoints, server_key=server_key)
+            path = r2["path"] if r2 else [{"lat": pob_pt[0], "lng": pob_pt[1]}, {"lat": drop_pt[0], "lng": drop_pt[1]}]
+            dist_mi = r2["distance_miles"] if r2 else 0.0
+            road_summary = (f"via {r2['road_summary']}" if r2 and r2.get("road_summary") else "Road route from recorded GPS pins")
+            source = r2["source"] if r2 else "estimated"
+        journey_leg = {
+            "label": "Leg 2 · Passenger Journey (Pickup → Drop-off)",
+            "from_label": booking.get("pickup_address") or "Pickup",
+            "to_label": booking.get("dropoff_address") or "Drop-off",
+            "start_point": {"lat": pob_pt[0], "lng": pob_pt[1]},
+            "end_point": {"lat": drop_pt[0], "lng": drop_pt[1]},
+            "started_at": on_board.get("timestamp") if on_board else "",
+            "ended_at": dropped.get("timestamp") if dropped else "",
+            "started_hhmm": _fmt_hhmm(on_board.get("timestamp")) if on_board else "",
+            "ended_hhmm": _fmt_hhmm(dropped.get("timestamp")) if dropped else "",
+            "duration_minutes": actual_min,
+            "duration_label": _fmt_duration(actual_min),
+            "distance_miles": dist_mi,
+            "road_summary": road_summary,
+            "source": source,
+            "path": path,
+        }
+
+    total_min = diff_minutes(en_route or arrived or on_board, dropped)
+    total_miles = round(
+        (approach_leg["distance_miles"] if approach_leg else 0.0)
+        + (journey_leg["distance_miles"] if journey_leg else 0.0),
+        2,
+    )
+    return {
+        "approach_leg": approach_leg,
+        "pickup_wait": pickup_wait,
+        "journey_leg": journey_leg,
+        "total_duration_minutes": total_min,
+        "total_duration_label": _fmt_duration(total_min),
+        "total_distance_miles": total_miles,
+        "has_live_breadcrumbs": bool(gps_track and len(gps_track) >= 2),
+        "breadcrumbs_count": len(gps_track or []),
+    }
+
+
 def job_audit_detail(conn, booking_id, maps_key=""):
     row = conn.execute(
         """SELECT b.*, c.name AS chauffeur_name, c.call_sign AS chauffeur_call_sign, c.phone AS chauffeur_phone,
@@ -360,6 +657,20 @@ def job_audit_detail(conn, booking_id, maps_key=""):
     actions = [dict(r) for r in conn.execute(
         "SELECT * FROM action_logs WHERE booking_id = ? ORDER BY id ASC", (bid,)
     ).fetchall()]
+    # Backfill GPS coordinates embedded in action details text (e.g. "First GPS fix after departure: lat, lng")
+    for a in actions:
+        if a.get("lat") is None or a.get("lng") is None:
+            m = _GPS_IN_TEXT_RE.search(str(a.get("details") or ""))
+            if m:
+                try:
+                    a["lat"] = float(m.group(1))
+                    a["lng"] = float(m.group(2))
+                    if booking.get("pickup_lat") and booking.get("pickup_lng"):
+                        a["pickup_dist_mi"] = round(extra_stops_pricing.haversine_miles(a["lat"], a["lng"], booking["pickup_lat"], booking["pickup_lng"]) or 0, 2)
+                    if booking.get("dropoff_lat") and booking.get("dropoff_lng"):
+                        a["dropoff_dist_mi"] = round(extra_stops_pricing.haversine_miles(a["lat"], a["lng"], booking["dropoff_lat"], booking["dropoff_lng"]) or 0, 2)
+                except ValueError:
+                    pass
     driver_msgs = [dict(r) for r in conn.execute(
         "SELECT * FROM driver_messages WHERE booking_id = ? ORDER BY id ASC", (bid,)
     ).fetchall()]
@@ -379,12 +690,15 @@ def job_audit_detail(conn, booking_id, maps_key=""):
     except Exception:
         gps_track = []
     stops = journey_stops.load(booking.get("stops"))
+    server_key = os.environ.get("GOOGLE_MAPS_SERVER_KEY", "").strip()
+    route_tracking = _build_route_tracking(booking, actions, gps_track, stops, server_key=server_key)
     return {
         "booking": booking,
         "stops": stops,
         "actions": actions,
         "actions_count": len(actions),
         "gps_track": gps_track,
+        "route_tracking": route_tracking,
         "driver_messages": driver_msgs,
         "customer_messages": customer_msgs,
         "confirmations": confirmations,
@@ -409,45 +723,50 @@ def _fetch_static_map_png(detail):
     if not maps_key:
         return None
     b = detail["booking"]
-    gps_track = detail.get("gps_track") or []
+    rt = detail.get("route_tracking") or {}
+    approach = rt.get("approach_leg")
+    journey = rt.get("journey_leg")
     gps_actions = [a for a in (detail.get("actions") or []) if a.get("lat") is not None and a.get("lng") is not None]
 
     params = [
-        ("size", "640x340"),
+        ("size", "640x360"),
         ("scale", "2"),
         ("maptype", "roadmap"),
         ("key", maps_key),
     ]
+    if approach and approach.get("start_point"):
+        sp = approach["start_point"]
+        params.append(("markers", f"color:0xd97706|label:S|{float(sp['lat']):.6f},{float(sp['lng']):.6f}"))
     if b.get("pickup_lat") and b.get("pickup_lng"):
         params.append(("markers", f"color:0x15803d|label:A|{float(b['pickup_lat']):.6f},{float(b['pickup_lng']):.6f}"))
     if b.get("dropoff_lat") and b.get("dropoff_lng"):
         params.append(("markers", f"color:0x1d4ed8|label:B|{float(b['dropoff_lat']):.6f},{float(b['dropoff_lng']):.6f}"))
-    for idx, act in enumerate(gps_actions[:9], 1):
-        params.append(("markers", f"color:0xc9b894|label:{idx}|{float(act['lat']):.6f},{float(act['lng']):.6f}"))
 
-    route_pts = []
-    if len(gps_track) >= 2:
-        route_pts = [(float(p["latitude"]), float(p["longitude"])) for p in gps_track]
-    else:
+    if approach and len(approach.get("path") or []) >= 2:
+        pts1 = _downsample_points([(float(p["lat"]), float(p["lng"])) for p in approach["path"]], max_points=45)
+        params.append(("path", "color:0xd97706ee|weight:5|" + "|".join(f"{lat:.5f},{lng:.5f}" for lat, lng in pts1)))
+    if journey and len(journey.get("path") or []) >= 2:
+        pts2 = _downsample_points([(float(p["lat"]), float(p["lng"])) for p in journey["path"]], max_points=45)
+        params.append(("path", "color:0x2563ebff|weight:5|" + "|".join(f"{lat:.5f},{lng:.5f}" for lat, lng in pts2)))
+    elif not approach:
+        route_pts = []
         if b.get("pickup_lat") and b.get("pickup_lng"):
             route_pts.append((float(b["pickup_lat"]), float(b["pickup_lng"])))
         for act in gps_actions:
             route_pts.append((float(act["lat"]), float(act["lng"])))
         if b.get("dropoff_lat") and b.get("dropoff_lng"):
             route_pts.append((float(b["dropoff_lat"]), float(b["dropoff_lng"])))
-    if len(route_pts) >= 2:
-        sampled = _downsample_points(route_pts, max_points=60)
-        path_str = "color:0x2563ebff|weight:5|" + "|".join(f"{lat:.5f},{lng:.5f}" for lat, lng in sampled)
-        params.append(("path", path_str))
-    elif not any(k == "markers" for k, _ in params):
-        params.append(("center", "51.5074,-0.1278"))
-        params.append(("zoom", "11"))
+        if len(route_pts) >= 2:
+            sampled = _downsample_points(route_pts, max_points=50)
+            params.append(("path", "color:0x2563ebff|weight:5|" + "|".join(f"{lat:.5f},{lng:.5f}" for lat, lng in sampled)))
+        elif not any(k == "markers" for k, _ in params):
+            params.append(("center", "51.5074,-0.1278"))
+            params.append(("zoom", "11"))
 
     url = "https://maps.googleapis.com/maps/api/staticmap?" + urllib.parse.urlencode(params)
     try:
-        ctx = ssl.create_default_context(cafile="/etc/ssl/cert.pem") if os.path.exists("/etc/ssl/cert.pem") else ssl.create_default_context()
         req = urllib.request.Request(url, headers={"User-Agent": "GAChauffeurs-Dispatch/1.0"})
-        with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=10, context=_ssl_ctx()) as resp:
             ctype = resp.headers.get("Content-Type", "")
             raw = resp.read()
             if resp.status == 200 and "image" in ctype and len(raw) > 1000:
@@ -459,7 +778,9 @@ def _fetch_static_map_png(detail):
 
 def _build_vector_route_drawing(detail, width=523, height=230):
     b = detail["booking"]
-    gps_track = detail.get("gps_track") or []
+    rt = detail.get("route_tracking") or {}
+    approach = rt.get("approach_leg")
+    journey = rt.get("journey_leg")
     gps_actions = [a for a in (detail.get("actions") or []) if a.get("lat") is not None and a.get("lng") is not None]
 
     all_pts = []
@@ -467,14 +788,15 @@ def _build_vector_route_drawing(detail, width=523, height=230):
         all_pts.append((float(b["pickup_lat"]), float(b["pickup_lng"])))
     if b.get("dropoff_lat") and b.get("dropoff_lng"):
         all_pts.append((float(b["dropoff_lat"]), float(b["dropoff_lng"])))
-    for p in gps_track:
-        all_pts.append((float(p["latitude"]), float(p["longitude"])))
+    for leg in (approach, journey):
+        if leg:
+            for p in leg.get("path") or []:
+                all_pts.append((float(p["lat"]), float(p["lng"])))
     for a in gps_actions:
         all_pts.append((float(a["lat"]), float(a["lng"])))
 
     d = Drawing(width, height)
     d.add(Rect(0, 0, width, height, fillColor=colors.HexColor("#17211c"), strokeColor=colors.HexColor("#c9b894"), strokeWidth=1))
-    # Subtle coordinate grid
     for gx in range(1, 6):
         x = width * gx / 6.0
         d.add(Line(x, 18, x, height - 24, strokeColor=colors.HexColor("#24332c"), strokeWidth=0.5))
@@ -482,7 +804,7 @@ def _build_vector_route_drawing(detail, width=523, height=230):
         y = 18 + (height - 42) * gy / 4.0
         d.add(Line(18, y, width - 18, y, strokeColor=colors.HexColor("#24332c"), strokeWidth=0.5))
 
-    d.add(String(14, height - 16, "GPS ROUTE SNAPSHOT (CHAUFFEUR TRACK)", fontName="Helvetica-Bold", fontSize=8.5, fillColor=GOLD))
+    d.add(String(14, height - 16, "GPS ROUTE SNAPSHOT (LEG 1 APPROACH + LEG 2 PASSENGER JOURNEY)", fontName="Helvetica-Bold", fontSize=8.5, fillColor=GOLD))
 
     if not all_pts:
         d.add(String(width / 2.0, height / 2.0, "No GPS coordinates recorded for this job yet.",
@@ -503,28 +825,24 @@ def _build_vector_route_drawing(detail, width=523, height=230):
         y = 26.0 + ((lat - min_lat) / lat_span) * plot_h
         return x, y
 
-    route_coords = []
-    if len(gps_track) >= 2:
-        for p in _downsample_points(gps_track, 120):
-            route_coords.extend(project(float(p["latitude"]), float(p["longitude"])))
-    else:
-        seq = []
-        if b.get("pickup_lat") and b.get("pickup_lng"):
-            seq.append((float(b["pickup_lat"]), float(b["pickup_lng"])))
-        for a in gps_actions:
-            seq.append((float(a["lat"]), float(a["lng"])))
-        if b.get("dropoff_lat") and b.get("dropoff_lng"):
-            seq.append((float(b["dropoff_lat"]), float(b["dropoff_lng"])))
-        for lat, lng in seq:
-            route_coords.extend(project(lat, lng))
+    if approach and len(approach.get("path") or []) >= 2:
+        c1 = []
+        for p in _downsample_points(approach["path"], 90):
+            c1.extend(project(float(p["lat"]), float(p["lng"])))
+        if len(c1) >= 4:
+            d.add(PolyLine(c1, strokeColor=colors.HexColor("#f59e0b"), strokeWidth=2.5))
 
-    if len(route_coords) >= 4:
-        d.add(PolyLine(route_coords, strokeColor=colors.HexColor("#38bdf8"), strokeWidth=2.6))
+    if journey and len(journey.get("path") or []) >= 2:
+        c2 = []
+        for p in _downsample_points(journey["path"], 90):
+            c2.extend(project(float(p["lat"]), float(p["lng"])))
+        if len(c2) >= 4:
+            d.add(PolyLine(c2, strokeColor=colors.HexColor("#38bdf8"), strokeWidth=2.8))
 
-    for idx, act in enumerate(gps_actions[:12], 1):
-        ax, ay = project(float(act["lat"]), float(act["lng"]))
-        d.add(Circle(ax, ay, 6.5, fillColor=GOLD, strokeColor=INK, strokeWidth=1.2))
-        d.add(String(ax, ay - 2.5, str(idx), textAnchor="middle", fontName="Helvetica-Bold", fontSize=7, fillColor=INK))
+    if approach and approach.get("start_point"):
+        sx, sy = project(float(approach["start_point"]["lat"]), float(approach["start_point"]["lng"]))
+        d.add(Circle(sx, sy, 8, fillColor=colors.HexColor("#d97706"), strokeColor=colors.white, strokeWidth=1.4))
+        d.add(String(sx, sy - 2.8, "S", textAnchor="middle", fontName="Helvetica-Bold", fontSize=8, fillColor=colors.white))
 
     if b.get("pickup_lat") and b.get("pickup_lng"):
         px, py = project(float(b["pickup_lat"]), float(b["pickup_lng"]))
@@ -536,8 +854,8 @@ def _build_vector_route_drawing(detail, width=523, height=230):
         d.add(Circle(dx, dy, 8.5, fillColor=colors.HexColor("#1d4ed8"), strokeColor=colors.white, strokeWidth=1.5))
         d.add(String(dx, dy - 3, "B", textAnchor="middle", fontName="Helvetica-Bold", fontSize=8.5, fillColor=colors.white))
 
-    legend = f"A = Pickup  |  B = Drop-off  |  Track points: {len(gps_track)}  |  GPS actions: {len(gps_actions)}"
-    d.add(String(14, 8, legend, fontName="Helvetica", fontSize=7.5, fillColor=colors.HexColor("#cfd6d1")))
+    legend = "S = Departure (Amber: Leg 1 Approach)  |  A = Pickup (Blue: Leg 2 Journey)  |  B = Drop-off"
+    d.add(String(14, 8, legend, fontName="Helvetica", fontSize=7.3, fillColor=colors.HexColor("#cfd6d1")))
     return d
 
 
@@ -613,14 +931,57 @@ def build_job_snapshot_pdf(detail):
         content.append(map_img)
     else:
         content.append(_build_vector_route_drawing(detail, width=w, height=225))
-    gps_count = len(detail.get("gps_track") or [])
-    gps_act_count = sum(1 for a in (detail.get("actions") or []) if a.get("lat") is not None and a.get("lng") is not None)
     content.append(Spacer(1, 4))
+    rt = detail.get("route_tracking") or {}
     content.append(p(
-        f"Map markers: A = Pickup, B = Drop-off, numbered pins = Chauffeur GPS actions ({gps_act_count}). "
-        f"Recorded live route GPS points: {gps_count}.",
+        f"Map markers: S = Chauffeur Departure (Amber line: Approach to Pickup), A = Pickup, B = Drop-off (Blue line: Passenger Journey). "
+        f"Recorded live GPS breadcrumbs: {rt.get('breadcrumbs_count', 0)}.",
         8, colors.HexColor("#52645a")
     ))
+
+    # Full Leg-by-Leg Route & Timing Summary Table
+    leg_rows = [[p("Leg / Stage", 8, font="Helvetica-Bold"), p("From → To", 8, font="Helvetica-Bold"),
+                 p("Time Window", 8, font="Helvetica-Bold"), p("Duration", 8, font="Helvetica-Bold"),
+                 p("Distance & Route", 8, font="Helvetica-Bold")]]
+    if rt.get("approach_leg"):
+        l1 = rt["approach_leg"]
+        win1 = f"{l1.get('started_hhmm') or '—'} → {l1.get('ended_hhmm') or '—'}"
+        leg_rows.append([
+            p("Leg 1: Approach to Pickup", 8, font="Helvetica-Bold"),
+            p(f"{l1.get('from_label', '')} → {l1.get('to_label', '')}", 8),
+            p(win1, 8),
+            p(l1.get("duration_label") or "—", 8, font="Helvetica-Bold"),
+            p(f"{float(l1.get('distance_miles') or 0):.1f} mi · {l1.get('road_summary') or ''}", 8),
+        ])
+    if rt.get("pickup_wait"):
+        pw = rt["pickup_wait"]
+        leg_rows.append([
+            p("Pickup Waiting Time", 8, font="Helvetica-Bold"),
+            p(b.get("pickup_address") or "Pickup location", 8),
+            p(f"{pw.get('started_hhmm') or '—'} → {pw.get('ended_hhmm') or '—'}", 8),
+            p(pw.get("duration_label") or "—", 8, font="Helvetica-Bold"),
+            p("Waiting for passenger to board", 8),
+        ])
+    if rt.get("journey_leg"):
+        l2 = rt["journey_leg"]
+        win2 = f"{l2.get('started_hhmm') or '—'} → {l2.get('ended_hhmm') or '—'}"
+        leg_rows.append([
+            p("Leg 2: Passenger Journey", 8, font="Helvetica-Bold"),
+            p(f"{l2.get('from_label', '')} → {l2.get('to_label', '')}", 8),
+            p(win2, 8),
+            p(l2.get("duration_label") or "—", 8, font="Helvetica-Bold"),
+            p(f"{float(l2.get('distance_miles') or 0):.1f} mi · {l2.get('road_summary') or ''}", 8),
+        ])
+    if len(leg_rows) > 1:
+        leg_rows.append([
+            p("TOTAL ACTIVE TRIP", 8, font="Helvetica-Bold"),
+            p("Departure → Drop-off", 8),
+            p("", 8),
+            p(rt.get("total_duration_label") or "—", 8, font="Helvetica-Bold"),
+            p(f"{float(rt.get('total_distance_miles') or 0):.1f} mi total", 8, font="Helvetica-Bold"),
+        ])
+        content += [Spacer(1, 10), p("LEG-BY-LEG JOURNEY & ROUTE TRACKING SUMMARY", 9, font="Helvetica-Bold"), Spacer(1, 4),
+                    tbl(leg_rows, [w * 0.19, w * 0.31, w * 0.13, w * 0.13, w * 0.24], header=True)]
 
     # Actions Timeline Table
     actions = detail.get("actions") or []

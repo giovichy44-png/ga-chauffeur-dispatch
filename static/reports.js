@@ -280,95 +280,141 @@ async function openJobDetail(bookingId) {
 
     const mapEl = $('job-audit-map');
     mapEl.innerHTML = '';
-    const gpsTrack = data.gps_track || [];
+    const rt = data.route_tracking || {};
+    const approach = rt.approach_leg || null;
+    const journey = rt.journey_leg || null;
+    const pickupWait = rt.pickup_wait || null;
     const gpsActions = data.actions.filter(a => a.lat != null && a.lng != null);
-    $('jd-map-note').textContent = gpsTrack.length >= 2
-      ? `Showing actual chauffeur GPS route taken (${gpsTrack.length} live GPS points), A (Pickup), B (Drop-off), and ${gpsActions.length} chauffeur action pin(s).`
-      : gpsActions.length
-        ? `Showing road route via ${gpsActions.length} chauffeur GPS action pin(s), A (Pickup), and B (Drop-off).`
-        : 'Showing road route from A (Pickup) to B (Drop-off). Live chauffeur GPS breadcrumbs are recorded automatically during trips.';
+
+    // Render color-coded route legend
+    const legendParts = [];
+    if (approach) {
+      legendParts.push(`<span><span class="legend-swatch" style="background:#d97706;"></span><strong>Leg 1 (Approach):</strong> S (Departure) → A (Pickup)</span>`);
+    }
+    if (journey) {
+      legendParts.push(`<span><span class="legend-swatch" style="background:#2563eb;"></span><strong>Leg 2 (Passenger Journey):</strong> A (Pickup) → B (Drop-off)</span>`);
+    }
+    legendParts.push(`<span><strong>Pins:</strong> S = Start · A = Pickup · B = Drop-off · 1–N = GPS Actions</span>`);
+    if ($('jd-map-legend')) $('jd-map-legend').innerHTML = legendParts.join('');
+
+    $('jd-map-note').textContent = rt.has_live_breadcrumbs
+      ? `Showing exact live chauffeur GPS track (${rt.breadcrumbs_count} GPS points) for both approach and passenger journey.`
+      : (approach || journey)
+        ? `Showing real driving road route computed through recorded chauffeur GPS pins (${gpsActions.length} pins). Live trips also record continuous 4-second GPS breadcrumbs.`
+        : 'Showing A (Pickup) and B (Drop-off).';
+
+    // Render Leg-by-Leg Tracking Summary Cards (visible directly on screen & screenshots)
+    const legCards = [];
+    if (approach) {
+      const win = approach.started_hhmm && approach.ended_hhmm ? `${approach.started_hhmm} → ${approach.ended_hhmm}` : '';
+      legCards.push(`<div class="leg-card leg-approach">
+        <div class="leg-title">Leg 1 · Approach to Pickup (S → A)</div>
+        <div class="leg-metric">${esc(approach.duration_label || '—')} · ${Number(approach.distance_miles || 0).toFixed(1)} mi</div>
+        <div class="leg-sub">${win ? `<strong>${esc(win)}</strong> · ` : ''}${esc(approach.road_summary || '')}<br>From: ${esc(approach.from_label || '')}<br>To: ${esc(approach.to_label || '')}</div>
+      </div>`);
+    }
+    if (pickupWait) {
+      legCards.push(`<div class="leg-card leg-wait">
+        <div class="leg-title">Pickup Waiting Time (At A)</div>
+        <div class="leg-metric">${esc(pickupWait.duration_label || '—')}</div>
+        <div class="leg-sub"><strong>${esc(pickupWait.started_hhmm || '')} → ${esc(pickupWait.ended_hhmm || '')}</strong><br>Arrived at pickup → Passenger on board</div>
+      </div>`);
+    }
+    if (journey) {
+      const win = journey.started_hhmm && journey.ended_hhmm ? `${journey.started_hhmm} → ${journey.ended_hhmm}` : '';
+      legCards.push(`<div class="leg-card leg-journey">
+        <div class="leg-title">Leg 2 · Passenger Journey (A → B)</div>
+        <div class="leg-metric">${esc(journey.duration_label || '—')} · ${Number(journey.distance_miles || 0).toFixed(1)} mi</div>
+        <div class="leg-sub">${win ? `<strong>${esc(win)}</strong> · ` : ''}${esc(journey.road_summary || '')}<br>From: ${esc(journey.from_label || '')}<br>To: ${esc(journey.to_label || '')}</div>
+      </div>`);
+    }
+    if (approach || journey) {
+      legCards.push(`<div class="leg-card leg-total">
+        <div class="leg-title">Total Active Chauffeur Trip</div>
+        <div class="leg-metric">${esc(rt.total_duration_label || '—')} · ${Number(rt.total_distance_miles || 0).toFixed(1)} mi</div>
+        <div class="leg-sub">GPS Action Pins: ${gpsActions.length} · Live Breadcrumbs: ${rt.breadcrumbs_count || 0}</div>
+      </div>`);
+    }
+    if ($('jd-leg-summary')) $('jd-leg-summary').innerHTML = legCards.join('');
 
     try {
       const maps = await ensureGoogleMaps(data.maps_key);
       const map = new maps.Map(mapEl, { center: { lat: 51.5074, lng: -0.1278 }, zoom: 11, mapTypeControl: false, streetViewControl: false });
       const bounds = new maps.LatLngBounds();
-      let ptA = null;
-      let ptB = null;
+
+      const amberArrow = { path: maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.5, strokeColor: '#ffffff', fillColor: '#d97706', fillOpacity: 1 };
+      const blueArrow = { path: maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.7, strokeColor: '#ffffff', fillColor: '#2563eb', fillOpacity: 1 };
+
+      // Draw Leg 1 (Approach to Pickup) real road polyline
+      if (approach?.path?.length >= 2) {
+        const path1 = approach.path.map(p => ({ lat: Number(p.lat), lng: Number(p.lng) }));
+        path1.forEach(pt => bounds.extend(pt));
+        new maps.Polyline({
+          map,
+          path: path1,
+          strokeColor: '#d97706',
+          strokeOpacity: 0.92,
+          strokeWeight: 5,
+          icons: [{ icon: amberArrow, offset: '24px', repeat: '95px' }],
+          zIndex: 18
+        });
+        if (approach.start_point) {
+          const sp = { lat: Number(approach.start_point.lat), lng: Number(approach.start_point.lng) };
+          bounds.extend(sp);
+          const sm = new maps.Marker({
+            map, position: sp,
+            label: { text: 'S', color: '#fff', fontWeight: '700' },
+            title: `Chauffeur Departure (${approach.started_hhmm || ''}): ${approach.from_label || ''}`,
+            icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#d97706', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 },
+            zIndex: 32
+          });
+          const siw = new maps.InfoWindow({ content: `<strong>Chauffeur Departure (S)</strong><br>${esc(approach.started_hhmm || '')} · ${esc(approach.from_label || '')}<br>Approach: ${esc(approach.duration_label || '')} · ${Number(approach.distance_miles || 0).toFixed(1)} mi` });
+          sm.addListener('click', () => siw.open({ map, anchor: sm }));
+        }
+      }
+
+      // Draw Leg 2 (Passenger Journey A -> B) real road polyline
+      if (journey?.path?.length >= 2) {
+        const path2 = journey.path.map(p => ({ lat: Number(p.lat), lng: Number(p.lng) }));
+        path2.forEach(pt => bounds.extend(pt));
+        new maps.Polyline({
+          map,
+          path: path2,
+          strokeColor: '#2563eb',
+          strokeOpacity: 0.95,
+          strokeWeight: 5.5,
+          icons: [{ icon: blueArrow, offset: '24px', repeat: '90px' }],
+          zIndex: 22
+        });
+      }
+
       if (b.pickup_lat && b.pickup_lng) {
-        ptA = { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) };
+        const ptA = { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) };
         bounds.extend(ptA);
-        new maps.Marker({ map, position: ptA, label: { text: 'A', color: '#fff' }, title: 'Pickup: ' + b.pickup_address,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#15803d', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 30 });
+        const mA = new maps.Marker({ map, position: ptA, label: { text: 'A', color: '#fff', fontWeight: '700' }, title: 'Pickup: ' + b.pickup_address,
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 12, fillColor: '#15803d', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 35 });
+        const iwA = new maps.InfoWindow({ content: `<strong>Pickup (A)</strong><br>${esc(b.pickup_address)}` + (pickupWait ? `<br>Wait at pickup: ${esc(pickupWait.duration_label)} (${esc(pickupWait.started_hhmm)} → ${esc(pickupWait.ended_hhmm)})` : '') });
+        mA.addListener('click', () => iwA.open({ map, anchor: mA }));
       }
       gpsActions.forEach((a, i) => {
         const pt = { lat: Number(a.lat), lng: Number(a.lng) };
         bounds.extend(pt);
         const info = `${a.action} at ${a.timestamp}` + (a.pickup_dist_mi != null ? ` · ${Number(a.pickup_dist_mi).toFixed(2)} mi from pickup` : '') + (a.dropoff_dist_mi != null ? ` · ${Number(a.dropoff_dist_mi).toFixed(2)} mi from drop-off` : '');
         const m = new maps.Marker({ map, position: pt, label: { text: String(i + 1), color: '#17211c', fontWeight: '700' }, title: info,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 10, fillColor: '#e8d6ad', fillOpacity: 1, strokeColor: '#17211c', strokeWeight: 2 }, zIndex: 25 });
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 9, fillColor: '#e8d6ad', fillOpacity: 1, strokeColor: '#17211c', strokeWeight: 2 }, zIndex: 26 });
         const iw = new maps.InfoWindow({ content: `<strong>${esc(a.action)}</strong><br>${esc(a.timestamp)}<br>${esc(a.details || '')}` });
         m.addListener('click', () => iw.open({ map, anchor: m }));
       });
       if (b.dropoff_lat && b.dropoff_lng) {
-        ptB = { lat: Number(b.dropoff_lat), lng: Number(b.dropoff_lng) };
+        const ptB = { lat: Number(b.dropoff_lat), lng: Number(b.dropoff_lng) };
         bounds.extend(ptB);
-        new maps.Marker({ map, position: ptB, label: { text: 'B', color: '#fff' }, title: 'Drop-off: ' + b.dropoff_address,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 11, fillColor: '#1d4ed8', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 30 });
+        const mB = new maps.Marker({ map, position: ptB, label: { text: 'B', color: '#fff', fontWeight: '700' }, title: 'Drop-off: ' + b.dropoff_address,
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 12, fillColor: '#1d4ed8', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 35 });
+        const iwB = new maps.InfoWindow({ content: `<strong>Drop-off (B)</strong><br>${esc(b.dropoff_address)}` + (journey ? `<br>Journey A→B: ${esc(journey.duration_label)} · ${Number(journey.distance_miles || 0).toFixed(1)} mi` : '') });
+        mB.addListener('click', () => iwB.open({ map, anchor: mB }));
       }
 
-      const arrowSymbol = { path: maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.6, strokeColor: '#ffffff', fillColor: '#38bdf8', fillOpacity: 1 };
-      if (gpsTrack.length >= 2) {
-        const trackPath = gpsTrack.map(p => ({ lat: Number(p.latitude), lng: Number(p.longitude) }));
-        trackPath.forEach(pt => bounds.extend(pt));
-        // Actual chauffeur GPS path with directional arrows
-        new maps.Polyline({
-          map,
-          path: trackPath,
-          strokeColor: '#2563eb',
-          strokeOpacity: 0.95,
-          strokeWeight: 5,
-          icons: [{ icon: arrowSymbol, offset: '25px', repeat: '90px' }],
-          zIndex: 20
-        });
-        if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
-      } else if (ptA && ptB && maps.DirectionsService) {
-        const dirSvc = new maps.DirectionsService();
-        const waypoints = (data.stops || []).map(addr => ({ location: addr, stopover: true }));
-        if (!waypoints.length && gpsActions.length) {
-          gpsActions.slice(0, 8).forEach(a => waypoints.push({ location: { lat: Number(a.lat), lng: Number(a.lng) }, stopover: false }));
-        }
-        dirSvc.route({
-          origin: ptA,
-          destination: ptB,
-          waypoints,
-          travelMode: maps.TravelMode.DRIVING
-        }, (result, status) => {
-          if (status === 'OK' && result?.routes?.[0]?.overview_path?.length) {
-            const roadPath = result.routes[0].overview_path;
-            roadPath.forEach(pt => bounds.extend(pt));
-            new maps.Polyline({
-              map,
-              path: roadPath,
-              strokeColor: '#2563eb',
-              strokeOpacity: 0.92,
-              strokeWeight: 5,
-              icons: [{ icon: arrowSymbol, offset: '25px', repeat: '110px' }],
-              zIndex: 15
-            });
-            if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
-          } else {
-            const fallbackPts = [ptA, ...gpsActions.map(a => ({ lat: Number(a.lat), lng: Number(a.lng) })), ptB];
-            new maps.Polyline({ map, path: fallbackPts, strokeColor: '#c9b894', strokeOpacity: 0.95, strokeWeight: 4 });
-            if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
-          }
-        });
-      } else {
-        const fallbackPts = [ptA, ...gpsActions.map(a => ({ lat: Number(a.lat), lng: Number(a.lng) })), ptB].filter(Boolean);
-        if (fallbackPts.length >= 2) {
-          new maps.Polyline({ map, path: fallbackPts, strokeColor: '#c9b894', strokeOpacity: 0.95, strokeWeight: 4 });
-        }
-        if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
-      }
+      if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
     } catch (e) {
       mapEl.innerHTML = `<p style="color:#fff;padding:18px;">Map preview unavailable (${esc(e.message)}).</p>`;
     }

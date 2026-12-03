@@ -28,7 +28,18 @@
   .badge-del{background:#fee2e2;color:#991b1b}
   .badge-admin{background:#17211c;color:#e8d6ad}
   .badge-staff{background:#e2e8f0;color:#334155}
-  #job-audit-map{width:100%;height:380px;border-radius:10px;border:1px solid #d4ddd5;background:#1d2824;margin:12px 0}
+  #job-audit-map{width:100%;height:420px;border-radius:10px;border:1px solid #d4ddd5;background:#1d2824;margin:12px 0}
+  .leg-tracking-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:0 0 14px}
+  .leg-card{background:#fafbf8;border:1px solid #d4ddd5;border-left:4px solid #c9b894;border-radius:8px;padding:10px 12px;font-size:12.5px}
+  .leg-card.leg-approach{border-left-color:#d97706}
+  .leg-card.leg-wait{border-left-color:#64748b}
+  .leg-card.leg-journey{border-left-color:#2563eb}
+  .leg-card.leg-total{border-left-color:#15803d;background:#f3f8f4}
+  .leg-card .leg-title{font-size:10.5px;font-weight:800;text-transform:uppercase;letter-spacing:.06em;color:#52645a;margin-bottom:4px}
+  .leg-card .leg-metric{font:700 1.05rem/1.2 Georgia,serif;color:#17211c;margin-bottom:3px}
+  .leg-card .leg-sub{font-size:11.5px;color:#475569;line-height:1.35}
+  .map-legend-row{display:flex;gap:14px;flex-wrap:wrap;align-items:center;font-size:12px;color:#334155;margin:0 0 10px}
+  .legend-swatch{display:inline-block;width:16px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}
   .job-audit-grid{display:grid;grid-template-columns:1.1fr 1fr;gap:16px}
   @media(max-width:860px){.job-audit-grid{grid-template-columns:1fr}}
   .timeline-item{padding:10px 12px;border-left:3px solid #c9b894;background:#fafbf8;border-radius:0 8px 8px 0;margin-bottom:8px;font-size:13px}
@@ -37,7 +48,7 @@
   .danger-btn{background:#991b1b;border-color:#991b1b;color:#fff}
   @media print{header,.rep-tabs,.rep-controls,.no-print{display:none!important}body{background:#fff}main{max-width:100%;padding:0}}
 </style>
-<script defer src="/reports.js?v=2"></script>
+<script defer src="/reports.js?v=3"></script>
 </head>
 <body>
 <header>
@@ -140,7 +151,9 @@
         </div>
       </div>
       <div id="job-audit-map"></div>
-      <p id="jd-map-note" style="font-size:12px;color:#52645a;margin:0 0 14px;"></p>
+      <div id="jd-map-legend" class="map-legend-row"></div>
+      <p id="jd-map-note" style="font-size:12px;color:#52645a;margin:0 0 10px;"></p>
+      <div id="jd-leg-summary" class="leg-tracking-grid"></div>
       <div class="job-audit-grid">
         <div>
           <h3 id="jd-actions-heading">Actions Taken</h3>

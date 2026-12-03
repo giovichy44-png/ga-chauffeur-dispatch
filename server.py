@@ -3539,12 +3539,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     now = time.time()
                     conn.execute("""
                         UPDATE action_logs
-                        SET details = replace(details, ' No recent GPS fix at the time of this action.', ?)
+                        SET details = replace(details, ' No recent GPS fix at the time of this action.', ?),
+                            lat = COALESCE(lat, ?),
+                            lng = COALESCE(lng, ?)
                         WHERE chauffeur_id = ? AND action = 'EN_ROUTE_PICKUP'
                           AND details LIKE '% No recent GPS fix at the time of this action.'
                           AND timestamp >= ?
                           AND booking_id IN (SELECT id FROM bookings WHERE chauffeur_id = ? AND status = 'EN_ROUTE')
                     """, (f" First GPS fix after departure: {coordinates[0]:.6f}, {coordinates[1]:.6f}.",
+                          coordinates[0], coordinates[1],
                           chauffeur["id"], datetime.fromtimestamp(now - 30, timezone.utc).isoformat(timespec="seconds"),
                           chauffeur["id"]))
                     conn.execute("""
