@@ -374,6 +374,7 @@ class DispatchBookingChanges(unittest.TestCase):
                 "manual_price_enabled": True,
                 "manual_net_fare": "200.00",
                 "include_vat": False,
+                "include_congestion": False,
             })
             nv_body, nv_status = handler.send_json.call_args.args
             self.assertEqual(nv_status, 201)
@@ -1013,3 +1014,38 @@ class DispatchBookingChanges(unittest.TestCase):
                         conn.commit()
                     server.process_queued_emails_once()
                     self.assertEqual(len(sent_calls), sent_before_q)
+
+                    # 12. Dispatch manual-price booking in Congestion Charge zone (Novotel London Bridge SE1) auto-adds £18.00 Congestion Charge
+                    h_cc = make_handler()
+                    h_cc.handle_create_booking({
+                        "source": "DISPATCH_PORTAL",
+                        "customer_name": "Mr Nexus",
+                        "customer_email": "info@ernest-sons.com",
+                        "pickup_address": "St Pancras International, London, UK",
+                        "dropoff_address": "Novotel London Bridge, 53-61 Southwark Bridge Rd, London SE1 9HH, UK",
+                        "pickup_datetime": "2026-12-07 10:51",
+                        "vehicle_class": "mercedes_v_class",
+                        "service_type": "Hourly chauffeur service",
+                        "hours_booked": 6,
+                        "manual_price_enabled": True,
+                        "manual_net_fare": "650.00",
+                        "include_vat": False,
+                        "send_confirmation": False,
+                    })
+                    cc_body, cc_status = h_cc.send_json.call_args.args
+                    self.assertEqual(cc_status, 201)
+                    self.assertEqual(cc_body["booking"]["congestion_charge"], 18.0)
+                    self.assertEqual(cc_body["booking"]["total_fare"], 668.0)
+
+                    # 13. Unified Sent Emails folder classifies CONFIRMATION, ARRIVAL, ALLOCATION, DISREGARD and returns full content
+                    with db.get_connection() as conn:
+                        conn.execute(
+                            "INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at) VALUES (?, ?, 'EMAIL', ?, ?, ?, 'DELIVERED', ?)",
+                            ("CNF-ALLOC-TEST", cc_body["booking"]["id"], "info@ernest-sons.com", "Chauffeur Assigned: GA-TEST1", "Full allocation email copy body", "2026-12-03 19:55:00"),
+                        )
+                        conn.commit()
+                        sent_log = server.fetch_unified_email_log(conn, limit=2000)
+                    alloc_row = next((r for r in sent_log if r.get("id") == "CNF-ALLOC-TEST"), None)
+                    self.assertIsNotNone(alloc_row)
+                    self.assertEqual(alloc_row["category"], "ALLOCATION")
+                    self.assertEqual(alloc_row["content"], "Full allocation email copy body")

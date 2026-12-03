@@ -1386,6 +1386,8 @@ function openEditBookingModal(bookingId) {
   document.getElementById('eb-extra-stops').value = Number(b.extra_stops_fee ?? 0).toFixed(2);
   const ebVat = document.getElementById('eb-include-vat');
   if (ebVat) ebVat.checked = Number(b.vat_amount || 0) > 0 || Number(b.fare_amount || 0) === 0;
+  const ebCong = document.getElementById('eb-include-congestion');
+  if (ebCong) ebCong.checked = Number(b.congestion_charge || 0) > 0;
   const ebSendConf = document.getElementById('eb-send-confirmation');
   if (ebSendConf) ebSendConf.checked = b.send_booking_confirmation !== 0;
   const ebSendArr = document.getElementById('eb-send-arrival-notification');
@@ -1450,6 +1452,7 @@ async function submitEditBooking(e) {
     waiting_fee: document.getElementById('eb-waiting').value || '0',
     extra_stops_fee: document.getElementById('eb-extra-stops').value || '0',
     include_vat: document.getElementById('eb-include-vat') ? document.getElementById('eb-include-vat').checked : true,
+    congestion_charge: document.getElementById('eb-include-congestion') ? (document.getElementById('eb-include-congestion').checked ? 18.0 : 0.0) : undefined,
     send_booking_confirmation: document.getElementById('eb-send-confirmation') ? document.getElementById('eb-send-confirmation').checked : true,
     send_arrival_notification: document.getElementById('eb-send-arrival-notification') ? document.getElementById('eb-send-arrival-notification').checked : true,
     special_requests: document.getElementById('eb-notes').value,
@@ -1556,8 +1559,89 @@ async function reinstateCompletedBooking(bookingId) {
   }
 }
 
+function renderCorporateClientImportOptions() {
+  const select = document.getElementById('corp-import-select');
+  if (!select) return;
+  const query = (document.getElementById('corp-import-filter')?.value || '').trim().toLowerCase();
+  const prevVal = select.value;
+  const existingEmails = new Set((App.corporateAccounts || []).map(a => String(a.email || '').trim().toLowerCase()).filter(Boolean));
+  const clients = (App.invoiceClients || []).filter(c => {
+    if (!c || (!c.name && !c.email)) return false;
+    if (!query) return true;
+    return [c.name, c.email, c.address].join(' ').toLowerCase().includes(query);
+  });
+  const opts = ['<option value="">Select an existing client…</option>'];
+  for (const c of clients) {
+    const emailLow = String(c.email || '').trim().toLowerCase();
+    const already = emailLow && existingEmails.has(emailLow);
+    const label = `${c.name || '(Unnamed)'}${c.email ? ` (${c.email})` : ' (no email saved)'}${already ? ' ✓ Already Corporate' : ''}`;
+    opts.push(`<option value="${escapeHtml(String(c.id))}">${escapeHtml(label)}</option>`);
+  }
+  select.innerHTML = opts.join('');
+  if (prevVal && clients.some(c => String(c.id) === String(prevVal))) {
+    select.value = prevVal;
+  } else if (query && clients.length === 1) {
+    select.value = String(clients[0].id);
+  }
+}
+
+window.fillCorporateFormFromClient = function() {
+  const select = document.getElementById('corp-import-select');
+  if (!select || !select.value) return;
+  const client = (App.invoiceClients || []).find(c => String(c.id) === String(select.value));
+  if (!client) return;
+  document.getElementById('corp-id').value = '';
+  document.getElementById('corp-company').value = client.name || '';
+  document.getElementById('corp-email').value = client.email || '';
+  if (!client.email) {
+    document.getElementById('corp-email').focus();
+  }
+};
+
+window.importSelectedClientToCorporate = async function() {
+  const select = document.getElementById('corp-import-select');
+  if (!select || !select.value) {
+    alert('Please select a client from the list first.');
+    return;
+  }
+  const client = (App.invoiceClients || []).find(c => String(c.id) === String(select.value));
+  if (!client) return;
+  const company = String(client.name || '').trim();
+  let email = String(client.email || '').trim();
+  if (!email) {
+    document.getElementById('corp-company').value = company;
+    document.getElementById('corp-email').value = '';
+    document.getElementById('corp-email').focus();
+    alert(`"${company}" has no email saved yet. Please type their email address in the Email Address box below and click Create Corporate Account.`);
+    return;
+  }
+  try {
+    const res = await fetch('/api/corporate-accounts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ company_name: company, contact_name: '', email })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not import client to corporate accounts.');
+      return;
+    }
+    App.corporateAccounts = data.corporate_accounts || App.corporateAccounts;
+    resetCorporateAccountForm();
+    select.value = '';
+    const filterInput = document.getElementById('corp-import-filter');
+    if (filterInput) filterInput.value = '';
+    renderCorporateAccounts();
+    showToast(`🏢 Added ${data.account.company_name} (${data.account.email}) to Corporate Accounts!`);
+    loadData();
+  } catch (err) {
+    alert('Failed to import client to corporate accounts.');
+  }
+};
+
 function renderCorporateAccounts() {
   const accounts = App.corporateAccounts || [];
+  renderCorporateClientImportOptions();
   const badge = document.getElementById('badge-corporate-count');
   if (badge) badge.textContent = String(accounts.length);
 
@@ -2759,13 +2843,67 @@ function initForm() {
 
   const manualPriceToggle = document.getElementById('f-manual-price-enabled');
   const includeVatToggle = document.getElementById('f-include-vat');
+  const includeCongestionToggle = document.getElementById('f-include-congestion');
+  const congestionHint = document.getElementById('f-congestion-hint');
   const manualPriceWrap = document.getElementById('wrap-manual-price');
   const manualPriceInput = document.getElementById('f-manual-price');
   const manualPriceBreakdown = document.getElementById('manual-price-breakdown');
   const openInvoiceAfter = document.getElementById('f-open-invoice-after');
+  let congestionManuallyToggled = false;
+
+  function isAddressInCongestionZone(address) {
+    const text = String(address || '').trim().toLowerCase();
+    if (!text) return false;
+    const postcodePatterns = [
+      /\b(ec1[a-z]?|ec2[a-z]?|ec3[a-z]?|ec4[a-z]?)\b/i,
+      /\b(wc1[a-z]?|wc2[a-z]?)\b/i,
+      /\b(w1[a-z]?)\b/i,
+      /\b(sw1[a-z]?)\b/i,
+      /\b(se1\s*[0-9]?[a-z]{0,2})\b/i,
+      /\b(nw1\s*[0-9]?[a-z]{0,2})\b/i
+    ];
+    if (postcodePatterns.some(rx => rx.test(text))) return true;
+    const keywords = [
+      'mayfair', 'soho', 'westminster', 'covent garden', 'fitzrovia',
+      'marylebone', 'city of london', 'bank', 'st paul', 'st james',
+      'belgravia', 'knightsbridge', 'victoria', 'waterloo', 'southwark',
+      'london bridge', 'borough', 'bloomsbury', 'strand', 'holborn',
+      'charing cross', 'piccadilly', 'albridge', 'whitehall', 'clerkenwell',
+      'barbican', 'farringdon', 'aldgate', 'moorgate', 'bishopsgate',
+      'cannon street', 'blackfriars', 'embankment', 'temple', 'pimlico'
+    ];
+    return keywords.some(kw => text.includes(kw));
+  }
+
+  function detectCongestionFromAddresses(spec) {
+    const stopsList = Array.isArray(intakeStops.values()) ? intakeStops.values() : [];
+    const addrs = [spec?.pickup || '', spec?.dropoff || '', ...stopsList];
+    return addrs.some(isAddressInCongestionZone);
+  }
+
+  function syncCongestionAutoDetect(spec, serverDetected = null) {
+    const localDetected = detectCongestionFromAddresses(spec);
+    const detected = serverDetected === true || localDetected;
+    if (!congestionManuallyToggled && includeCongestionToggle) {
+      includeCongestionToggle.checked = detected;
+    }
+    if (congestionHint) {
+      if (detected && includeCongestionToggle?.checked) {
+        congestionHint.textContent = '(Auto-detected in Congestion Charge zone)';
+      } else if (detected && !includeCongestionToggle?.checked) {
+        congestionHint.textContent = '(Address in CC zone — manually unchecked)';
+      } else {
+        congestionHint.textContent = '';
+      }
+    }
+  }
 
   function isIncludeVat() {
     return !includeVatToggle || includeVatToggle.checked;
+  }
+
+  function isIncludeCongestion() {
+    return Boolean(includeCongestionToggle && includeCongestionToggle.checked);
   }
 
   function parseManualPricing() {
@@ -2777,12 +2915,15 @@ function initForm() {
     }
     const netPence = Math.round(num * 100);
     const vatPence = isIncludeVat() ? Math.round(netPence * 20 / 100) : 0;
-    const totalPence = netPence + vatPence;
+    const congPence = isIncludeCongestion() ? 1800 : 0;
+    const totalPence = netPence + vatPence + congPence;
     return {
       valid: true,
       includeVat: isIncludeVat(),
+      includeCongestion: isIncludeCongestion(),
       net: (netPence / 100).toFixed(2),
       vat: (vatPence / 100).toFixed(2),
+      congestion: (congPence / 100).toFixed(2),
       total: (totalPence / 100).toFixed(2)
     };
   }
@@ -2803,14 +2944,22 @@ function initForm() {
   if (includeVatToggle) {
     includeVatToggle.addEventListener('change', updatePricePreview);
   }
+  if (includeCongestionToggle) {
+    includeCongestionToggle.addEventListener('change', () => {
+      congestionManuallyToggled = true;
+      updatePricePreview();
+    });
+  }
   if (manualPriceInput) {
     manualPriceInput.addEventListener('input', updatePricePreview);
   }
 
   form.addEventListener('duplicate-booking', ({detail: booking}) => {
     form.reset();
+    congestionManuallyToggled = false;
     if (manualPriceToggle) manualPriceToggle.checked = false;
     if (includeVatToggle) includeVatToggle.checked = Number(booking.vat_amount || 0) > 0 || Number(booking.fare_amount || 0) === 0;
+    if (includeCongestionToggle) includeCongestionToggle.checked = Number(booking.congestion_charge || 0) > 0;
     if (manualPriceWrap) manualPriceWrap.style.display = 'none';
     if (manualPriceInput) {
       manualPriceInput.value = '';
@@ -2851,18 +3000,22 @@ function initForm() {
     const total = document.getElementById('calc-fare-total');
     const sub = document.getElementById('calc-fare-sub');
     const title = document.getElementById('fare-service-title');
+    syncCongestionAutoDetect(spec);
     const addVat = isIncludeVat();
+    const addCong = isIncludeCongestion();
     const manual = parseManualPricing();
     if (manual) {
       title.textContent = 'MANUAL PRICE · ' + spec.service;
       if (!manual.valid) {
         total.textContent = 'Enter price';
-        sub.textContent = addVat ? 'Enter net price before 20% VAT below' : 'Enter price (No VAT) below';
-        if (manualPriceBreakdown) manualPriceBreakdown.textContent = addVat ? 'Enter the net price before 20% VAT.' : 'No VAT will be added (0%).';
+        const congPart = addCong ? ' + £18.00 Congestion Charge' : '';
+        sub.textContent = (addVat ? 'Enter net price before 20% VAT below' : 'Enter price (No VAT) below') + congPart;
+        if (manualPriceBreakdown) manualPriceBreakdown.textContent = (addVat ? 'Enter the net price before 20% VAT.' : 'No VAT will be added (0%).') + (addCong ? ' £18.00 Congestion Charge will be added.' : '');
       } else {
         total.textContent = `£${manual.total}`;
-        sub.textContent = addVat ? `Manual £${manual.net} + £${manual.vat} VAT (20%)` : `Manual £${manual.net} · No VAT (0%)`;
-        if (manualPriceBreakdown) manualPriceBreakdown.textContent = addVat ? `VAT (20%): £${manual.vat} · Total: £${manual.total}` : `No VAT (0%) · Total: £${manual.total}`;
+        const congPart = manual.includeCongestion ? ' + £18.00 Congestion' : '';
+        sub.textContent = addVat ? `Manual £${manual.net} + £${manual.vat} VAT (20%)${congPart}` : `Manual £${manual.net} · No VAT (0%)${congPart}`;
+        if (manualPriceBreakdown) manualPriceBreakdown.textContent = addVat ? `VAT (20%): £${manual.vat}${congPart} · Total: £${manual.total}` : `No VAT (0%)${congPart} · Total: £${manual.total}`;
       }
       return;
     }
@@ -2886,12 +3039,17 @@ function initForm() {
       const quote = await response.json();
       if (!response.ok) throw Error(quote.error);
       if (id !== previewRequest) return;
-      const shownTotal = addVat ? quote.total_fare : Math.max(0, quote.total_fare - (quote.vat_amount || 0));
+      const serverCong = Number(quote.congestion_charge || 0) > 0;
+      syncCongestionAutoDetect(spec, serverCong);
+      const effectiveCong = isIncludeCongestion() ? 18.0 : 0.0;
+      const basePlusFees = Number(quote.total_fare || 0) - Number(quote.vat_amount || 0) - Number(quote.congestion_charge || 0);
+      const shownTotal = Math.max(0, basePlusFees + (addVat ? Number(quote.vat_amount || 0) : 0) + effectiveCong);
       total.textContent = `£${shownTotal.toFixed(2)}`;
-      const vatText = addVat ? `includes £${quote.vat_amount.toFixed(2)} VAT` : 'No VAT (0%)';
+      const vatText = addVat ? `includes £${Number(quote.vat_amount || 0).toFixed(2)} VAT` : 'No VAT (0%)';
+      const congText = effectiveCong > 0 ? ' · +£18.00 Congestion Charge' : '';
       sub.textContent = quote.billable_hours
-        ? `${quote.billable_hours} billable hours · ${quote.included_miles} miles included · ${quote.excess_miles} excess miles · ${vatText}`
-        : (addVat ? `Includes £${quote.vat_amount.toFixed(2)} VAT` : 'No VAT (0% — VAT excluded)');
+        ? `${quote.billable_hours} billable hours · ${quote.included_miles} miles included · ${quote.excess_miles} excess miles · ${vatText}${congText}`
+        : (addVat ? `Includes £${Number(quote.vat_amount || 0).toFixed(2)} VAT${congText}` : `No VAT (0% — VAT excluded)${congText}`);
       title.textContent = quote.service_label;
     } catch (error) {
       if (id !== previewRequest) return;
@@ -2953,6 +3111,8 @@ function initForm() {
         send_confirmation: sendConfirmation,
         send_arrival_notification: document.getElementById('f-send-arrival-notification') ? document.getElementById('f-send-arrival-notification').checked : true,
         include_vat: addVat,
+        include_congestion: isIncludeCongestion(),
+        congestion_charge: isIncludeCongestion() ? 18.0 : 0.0,
         corporate_invoice_name: document.getElementById('f-corporate-invoice-name').value.trim(),
         source: 'DISPATCH_PORTAL'
       };
@@ -2963,9 +3123,10 @@ function initForm() {
 
       try {
         if (manual) {
+          const congSuffix = manual.includeCongestion ? ' + £18.00 Congestion Charge' : '';
           const confirmMsg = addVat
-            ? `Manual price: £${manual.net} + £${manual.vat} VAT (20%) = £${manual.total} total. Create this booking and draft invoice?`
-            : `Manual price: £${manual.net} (No VAT). Create this booking and draft invoice?`;
+            ? `Manual price: £${manual.net} + £${manual.vat} VAT (20%)${congSuffix} = £${manual.total} total. Create this booking and draft invoice?`
+            : `Manual price: £${manual.net} (No VAT)${congSuffix} = £${manual.total} total. Create this booking and draft invoice?`;
           if (!confirm(confirmMsg)) {
             submitBtn.disabled = false;
             submitBtn.textContent = 'Create booking ↗';
@@ -2977,9 +3138,12 @@ function initForm() {
             const spec={pickup:payload.pickup_address,dropoff:payload.dropoff_address,vehicle:payload.vehicle_class,service:payload.service_type,hours:payload.hours_booked,stops:JSON.stringify(payload.stops)};
             const qr=await fetch('/api/route-quote?'+new URLSearchParams(spec));const q=await qr.json();
             if(!qr.ok)throw Error(q.error||'Unable to verify route.');
-            const confirmTotal = addVat ? q.total_fare : Math.max(0, q.total_fare - (q.vat_amount || 0));
+            const effCong = payload.include_congestion ? 18.0 : 0.0;
+            const baseAndFees = Number(q.total_fare || 0) - Number(q.vat_amount || 0) - Number(q.congestion_charge || 0);
+            const confirmTotal = Math.max(0, baseAndFees + (addVat ? Number(q.vat_amount || 0) : 0) + effCong);
             const vatSuffix = addVat ? '' : ' (No VAT)';
-            if(!confirm(payload.service_type.startsWith('Open hours') ? 'Create this open-hours booking with billing after the journey?' : 'Verified journey total: £'+confirmTotal.toFixed(2)+vatSuffix+'. Create this booking?')){submitBtn.disabled=false;submitBtn.textContent='Create booking ↗';return;}
+            const congSuffix = effCong > 0 ? ' (incl. £18.00 Congestion Charge)' : '';
+            if(!confirm(payload.service_type.startsWith('Open hours') ? 'Create this open-hours booking with billing after the journey?' : 'Verified journey total: £'+confirmTotal.toFixed(2)+vatSuffix+congSuffix+'. Create this booking?')){submitBtn.disabled=false;submitBtn.textContent='Create booking ↗';return;}
             payload.quote_token=q.quote_token;
           }
         }
@@ -2996,6 +3160,9 @@ function initForm() {
             : ' No confirmation sent.';
           const invoiceLabel = data.booking.invoice_number ? ` Draft invoice ${data.booking.invoice_number} created.` : '';
           form.reset();
+          congestionManuallyToggled = false;
+          if (includeCongestionToggle) includeCongestionToggle.checked = false;
+          if (congestionHint) congestionHint.textContent = '';
           if (hourlyToggle) hourlyToggle.checked = false;
           if (wrapHours) wrapHours.style.display = 'none';
           if (dInput) dInput.required = true;
@@ -3084,19 +3251,29 @@ window.setOutboxFilter = function(filter, btn) {
 
 function renderOutboxTable() {
   const tbody = document.getElementById('outbox-table-body');
+  const totalBadge = document.getElementById('badge-outbox-count');
+  const allEmails = App.confirmations || [];
+  if (totalBadge) totalBadge.textContent = String(allEmails.length);
   if (!tbody) return;
 
   const filter = App.outboxFilter || 'ALL';
   const query = String(document.getElementById('outbox-search')?.value || '').trim().toLowerCase();
-  const rows = (App.confirmations || []).filter(c => {
+  const rows = allEmails.filter(c => {
     const cat = String(c.category || (c.channel === 'INVOICE' ? 'INVOICE' : 'CONFIRMATION')).toUpperCase();
     if (filter !== 'ALL' && cat !== filter) return false;
     if (query) {
-      const hay = [c.recipient, c.confirmation_code, c.reference, c.subject, c.sent_at, cat].join(' ').toLowerCase();
+      const hay = [c.recipient, c.customer_name, c.confirmation_code, c.reference, c.subject, c.sent_at, cat].join(' ').toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
   });
+
+  const countSummary = document.getElementById('outbox-count-summary');
+  if (countSummary) {
+    countSummary.textContent = rows.length === allEmails.length
+      ? `(${allEmails.length} total sent)`
+      : `(Showing ${rows.length} of ${allEmails.length})`;
+  }
 
   if (rows.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 20px;">No matching sent emails or invoices logged yet.</td></tr>';
@@ -3140,26 +3317,36 @@ function renderOutboxTable() {
     const catUpper = String(c.category || c.channel || '').toUpperCase();
     const isInvoice = catUpper === 'INVOICE';
     const isArrival = catUpper === 'ARRIVAL';
+    const isAllocation = catUpper === 'ALLOCATION';
+    const isDisregard = catUpper === 'DISREGARD';
     const typeBadge = isInvoice
       ? '<span style="background:rgba(201,184,148,0.18);border:1px solid var(--gold-accent);color:var(--gold-accent);font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">INVOICE</span>'
       : isArrival
         ? '<span style="background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#34d399;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">ARRIVAL</span>'
-        : '<span style="background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.4);color:#38bdf8;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">CONFIRMATION</span>';
+        : isAllocation
+          ? '<span style="background:rgba(168,85,247,0.18);border:1px solid rgba(168,85,247,0.5);color:#d8b4fe;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">ALLOCATION</span>'
+          : isDisregard
+            ? '<span style="background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.5);color:#fcd34d;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">DISREGARD</span>'
+            : '<span style="background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.4);color:#38bdf8;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">CONFIRMATION</span>';
+    const viewBtn = `<button type="button" class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; border-color: rgba(201,184,148,0.5); color: var(--gold-accent);" onclick="openSentEmailCopy('${escapeHtml(c.id)}')">👁️ View Copy</button>`;
     let actionHtml = '';
     if (isQueued) {
       const targetId = qMatch ? qMatch.id : c.id;
       actionHtml = `<div style="display:flex;gap:5px;flex-wrap:wrap;">
+        ${viewBtn}
         <button class="btn btn-gold" style="font-size: 11px; padding: 4px 9px; background:#dc2626; border-color:#ef4444; color:#fff;" onclick="retrieveQueuedEmail('${escapeHtml(targetId)}')">↩️ Retrieve Email</button>
         <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="sendQueuedEmailNow('${escapeHtml(targetId)}')">Send Now</button>
       </div>`;
     } else if (isInvoice && c.invoice_id) {
       actionHtml = `<div style="display:flex;gap:5px;flex-wrap:wrap;">
+        ${viewBtn}
         <a class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; text-decoration:none;" href="/invoices.html?edit=${encodeURIComponent(c.invoice_id)}">Open Invoice</a>
         ${!isRetrieved ? `<button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="sendDisregardNotice('${escapeHtml(c.recipient)}', '${escapeHtml(c.reference || '')}', '${escapeHtml(c.subject || '')}', '${escapeHtml(c.booking_id || '')}')">Disregard Notice</button>` : ''}
       </div>`;
     } else {
       actionHtml = `<div style="display:flex;gap:5px;flex-wrap:wrap;">
-        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="resendConf('${c.id}')">Resend</button>
+        ${viewBtn}
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="resendConf('${escapeHtml(c.id)}')">Resend</button>
         ${!isRetrieved && !isFailed ? `<button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="sendDisregardNotice('${escapeHtml(c.recipient)}', '${escapeHtml(c.reference || '')}', '${escapeHtml(c.subject || '')}', '${escapeHtml(c.booking_id || '')}')">Disregard Notice</button>` : ''}
       </div>`;
     }
@@ -3167,14 +3354,63 @@ function renderOutboxTable() {
     <tr>
       <td>${statusBadgeHtml}</td>
       <td>${typeBadge}</td>
-      <td><strong>${escapeHtml(c.recipient)}</strong></td>
+      <td><strong>${escapeHtml(c.recipient)}</strong>${c.customer_name ? `<div style="font-size:11px;color:var(--text-dim);">${escapeHtml(c.customer_name)}</div>` : ''}</td>
       <td><span style="font-family: var(--font-mono); color: var(--gold-accent);">${escapeHtml(c.reference || c.confirmation_code || '-')}</span></td>
-      <td style="max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</td>
+      <td style="max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; text-decoration: underline; text-decoration-color: rgba(201,184,148,0.4);" title="Click to read full email copy — ${escapeHtml(c.subject)}" onclick="openSentEmailCopy('${escapeHtml(c.id)}')">${escapeHtml(c.subject)}</td>
       <td style="font-size: 11px; color: var(--text-dim);">${escapeHtml(c.sent_at)}</td>
       <td>${actionHtml}</td>
     </tr>
   `}).join('');
 }
+
+let lastViewedEmailCopyText = '';
+window.openSentEmailCopy = function(emailId) {
+  const item = (App.confirmations || []).find(c => String(c.id) === String(emailId));
+  if (!item) return;
+  const titleEl = document.getElementById('email-copy-modal-title');
+  const bodyEl = document.getElementById('email-copy-modal-body');
+  if (!bodyEl) return;
+  const catUpper = String(item.category || item.channel || 'CONFIRMATION').toUpperCase();
+  const ref = item.reference || item.confirmation_code || '-';
+  if (titleEl) titleEl.textContent = `Sent ${catUpper} Copy · ${ref}`;
+  const rawBody = String(item.content || item.detail || '').trim() || '(No plain-text copy stored for this record.)';
+  lastViewedEmailCopyText = `Subject: ${item.subject || ''}\nTo: ${item.recipient || ''}\nSent: ${item.sent_at || ''}\nReference: ${ref}\n\n${rawBody}`;
+  const statusText = String(item.delivery_status || item.status || 'DELIVERED').toUpperCase();
+  const openInfo = item.opened_at ? `Opened ${item.opened_at}${Number(item.open_count || 0) > 1 ? ` (${item.open_count}×)` : ''}` : 'Not opened yet';
+  const delInfo = item.delivered_at ? `Delivered ${item.delivered_at}` : (item.sent_at || '');
+  const isInvoice = catUpper === 'INVOICE';
+  bodyEl.innerHTML = `
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:8px; background:rgba(15,23,20,0.65); border:1px solid var(--border); border-radius:8px; padding:12px; font-size:12px;">
+      <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">From</span><strong>enquiries@gachauffeurs.co.uk</strong></div>
+      <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">To (Client)</span><strong>${escapeHtml(item.recipient || '-')}</strong></div>
+      <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Reference / Passenger</span><strong style="color:var(--gold-accent);">${escapeHtml(ref)}</strong>${item.customer_name ? ` · ${escapeHtml(item.customer_name)}` : ''}</div>
+      <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Sent At</span><strong>${escapeHtml(item.sent_at || '-')}</strong></div>
+      <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Delivery Status</span><strong>${escapeHtml(statusText)}</strong> (${escapeHtml(delInfo)})</div>
+      <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Client Read Status</span><strong>${escapeHtml(openInfo)}</strong></div>
+    </div>
+    <div style="font-size:13px; color:#f8fafc;"><strong>Subject:</strong> ${escapeHtml(item.subject || '(No subject)')}</div>
+    <pre style="margin:0; padding:14px; background:#0d1310; border:1px solid var(--border); border-radius:8px; color:#edf0ea; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12.5px; line-height:1.55; white-space:pre-wrap; word-break:break-word; max-height:46vh; overflow-y:auto;">${escapeHtml(rawBody)}</pre>
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+      <button type="button" class="btn btn-secondary" onclick="copySentEmailBody()">📋 Copy Full Email Text</button>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        ${isInvoice && item.invoice_id
+          ? `<a class="btn btn-gold" style="text-decoration:none;" href="/invoices.html?edit=${encodeURIComponent(item.invoice_id)}">Open Invoice / PDF ↗</a>`
+          : `<button type="button" class="btn btn-gold" onclick="closeModal('modal-view-email-copy'); resendConf('${escapeHtml(item.id)}')">Resend This Email</button>`}
+        <button type="button" class="btn btn-secondary" onclick="closeModal('modal-view-email-copy')">Close</button>
+      </div>
+    </div>
+  `;
+  openModal('modal-view-email-copy');
+};
+
+window.copySentEmailBody = async function() {
+  try {
+    await navigator.clipboard.writeText(lastViewedEmailCopyText || '');
+    showToast('📋 Copied email copy to clipboard.');
+  } catch (e) {
+    alert('Could not copy automatically — please select and copy the text manually.');
+  }
+};
 
 let emailUndoTickTimer = null;
 function renderEmailUndoBar() {

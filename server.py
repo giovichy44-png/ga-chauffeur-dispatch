@@ -1272,8 +1272,10 @@ def is_congestion_charge_zone(address=""):
         "mayfair", "soho", "westminster", "covent garden", "fitzrovia",
         "marylebone", "city of london", "bank", "st paul", "st james",
         "belgravia", "knightsbridge", "victoria", "waterloo", "southwark",
-        "london bridge", "bloomsbury", "strand", "holborn", "charing cross",
-        "piccadilly", "albridge", "whitehall", "clerkenwell"
+        "london bridge", "borough", "bloomsbury", "strand", "holborn",
+        "charing cross", "piccadilly", "albridge", "whitehall", "clerkenwell",
+        "barbican", "farringdon", "aldgate", "moorgate", "bishopsgate",
+        "cannon street", "blackfriars", "embankment", "temple", "pimlico"
     ]
     return any(kw in text for kw in cc_keywords)
 
@@ -1918,12 +1920,12 @@ def poll_resend_email_statuses():
             continue
 
 
-def fetch_unified_email_log(conn, limit=200):
+def fetch_unified_email_log(conn, limit=2000):
     cursor = conn.cursor()
     track_by_token = {}
     track_by_invoice = {}
     try:
-        for tr in cursor.execute("SELECT * FROM email_tracking ORDER BY id DESC LIMIT 500").fetchall():
+        for tr in cursor.execute("SELECT * FROM email_tracking ORDER BY id DESC LIMIT 2000").fetchall():
             d = dict(tr)
             track_by_token[d["tracking_token"]] = d
             if d.get("invoice_id") and int(d["invoice_id"]) not in track_by_invoice:
@@ -1943,7 +1945,14 @@ def fetch_unified_email_log(conn, limit=200):
     for r in cursor.fetchall():
         item = dict(r)
         subj_low = str(item.get("subject") or "").lower()
-        item["category"] = "ARRIVAL" if "arrived" in subj_low else "CONFIRMATION"
+        if "arrived" in subj_low:
+            item["category"] = "ARRIVAL"
+        elif any(k in subj_low for k in ("chauffeur assigned", "chauffeur update", "allocated", "chauffeur details")):
+            item["category"] = "ALLOCATION"
+        elif "disregard" in subj_low:
+            item["category"] = "DISREGARD"
+        else:
+            item["category"] = "CONFIRMATION"
         item["reference"] = item.get("confirmation_code") or "-"
         tr = track_by_token.get(item.get("tracking_token"))
         if tr:
@@ -1973,6 +1982,7 @@ def fetch_unified_email_log(conn, limit=200):
                 "confirmation_code": item.get("reference") or "-",
                 "reference": item.get("reference") or "-",
                 "subject": item.get("subject") or "",
+                "content": item.get("detail") or "",
                 "status": (tr.get("delivery_status") if tr else None) or item.get("status") or "DELIVERED",
                 "delivery_status": (tr.get("delivery_status") if tr else None) or item.get("status") or "DELIVERED",
                 "delivered_at": (tr.get("delivered_at") if tr else None) or item.get("delivered_at"),
@@ -1989,6 +1999,7 @@ def fetch_unified_email_log(conn, limit=200):
                 continue
             code = dispatch_invoices.number(inv["id"])
             tr = track_by_invoice.get(int(inv["id"]))
+            total_gbp = f"£{(int(inv['total_pence'] or 0) / 100.0):.2f}"
             rows.append({
                 "id": f"INVHIST-{inv['id']}",
                 "booking_id": "",
@@ -1999,6 +2010,7 @@ def fetch_unified_email_log(conn, limit=200):
                 "confirmation_code": code,
                 "reference": code,
                 "subject": f"GA Chauffeurs invoice {code} ({inv['client_name']})",
+                "content": f"Tax Invoice {code}\nClient: {inv['client_name']}\nIssued: {inv['issued']}\nTotal: {total_gbp}\n\nOpen this invoice from Invoicing to view or download the PDF copy.",
                 "status": (tr.get("delivery_status") if tr else None) or "DELIVERED",
                 "delivery_status": (tr.get("delivery_status") if tr else None) or "DELIVERED",
                 "delivered_at": tr.get("delivered_at") if tr else None,
@@ -4512,7 +4524,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         cursor.execute("SELECT * FROM chauffeurs WHERE archived_at IS NULL ORDER BY id ASC")
         chauffeurs = [{key: row[key] for key in row.keys() if key != "photo_jpeg"} for row in cursor.fetchall()]
 
-        confirmations = fetch_unified_email_log(conn, limit=200)
+        confirmations = fetch_unified_email_log(conn, limit=2000)
         invoice_clients = [
             dict(r) for r in cursor.execute(
                 "SELECT id, name, email, address FROM invoice_clients WHERE archived_at IS NULL ORDER BY lower(name) ASC"
@@ -4869,18 +4881,29 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             net_fare = manual_net_pence / 100.0
             parking_fee = 0.0
             dropoff_fee = 0.0
-            congestion_charge = 0.0
-            subtotal = net_fare
+            if "include_congestion" in payload:
+                congestion_charge = 18.0 if bool(payload.get("include_congestion")) else 0.0
+            elif payload.get("congestion_charge") is not None:
+                try:
+                    congestion_charge = round(max(0.0, float(payload.get("congestion_charge") or 0.0)), 2)
+                except (ValueError, TypeError):
+                    congestion_charge = 0.0
+            else:
+                cc_addrs = [payload.get("pickup_address", ""), payload.get("dropoff_address", ""), *(stops or [])]
+                congestion_charge = 18.0 if any(is_congestion_charge_zone(a) for a in cc_addrs) else 0.0
+            subtotal = round(net_fare + congestion_charge, 2)
             vat_amount = vat_pence / 100.0
-            total_fare = (manual_net_pence + vat_pence) / 100.0
+            total_fare = round((manual_net_pence + vat_pence) / 100.0 + congestion_charge, 2)
         elif verified_quote:
-            subtotal = round(verified_quote["total_fare"] - verified_quote["vat_amount"], 2)
             net_fare = verified_quote["base_fare"]
             parking_fee = verified_quote["parking_fee"]
             dropoff_fee = verified_quote["dropoff_fee"]
             congestion_charge = verified_quote["congestion_charge"]
+            if (payload.get("source") == "DISPATCH_PORTAL" or self.current_dispatch_user() is not None) and "include_congestion" in payload:
+                congestion_charge = 18.0 if bool(payload.get("include_congestion")) else 0.0
             vat_amount = verified_quote["vat_amount"] if include_vat else 0.0
-            total_fare = verified_quote["total_fare"] if include_vat else subtotal
+            subtotal = round(net_fare + parking_fee + dropoff_fee + congestion_charge, 2)
+            total_fare = round(subtotal + vat_amount, 2)
             distance_mi = verified_quote["distance_miles"]
             duration_min = round(verified_quote["duration_minutes"])
             pickup_lat, pickup_lng = (verified_quote["pickup_location"][k] for k in ("lat", "lng"))
@@ -7780,7 +7803,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
     def handle_get_confirmations(self):
         conn = db.get_connection()
-        rows = fetch_unified_email_log(conn, limit=200)
+        rows = fetch_unified_email_log(conn, limit=2000)
         conn.close()
         self.send_json({"confirmations": rows, "count": len(rows)})
 

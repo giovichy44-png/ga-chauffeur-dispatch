@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const form = $('invoice-form');
-const state = {invoices: [], invoice_clients: [], invoice_items: [], invFilter: 'open'};
+const state = {invoices: [], invoice_clients: [], invoice_items: [], corporate_accounts: [], invFilter: 'open'};
 const currency = new Intl.NumberFormat('en-GB', {style:'currency', currency:'GBP'});
 const money = pence => currency.format((Number(pence) || 0) / 100);
 const code = id => 'GA-INV-' + String(id).padStart(5, '0');
@@ -391,7 +391,48 @@ function renderClients() {
       .filter(([key]) => !['Email','Billing address'].includes(key)).map(([key, value]) => key + ' · ' + value)]
       .filter(Boolean).join(' · ');
     const controls = [];
-    if (!client.archived_at) controls.push(button('Edit client', () => fill($('client-form'), client)));
+    if (!client.archived_at) {
+      const emailLow = String(client.email || '').trim().toLowerCase();
+      const nameLow = String(client.name || '').trim().toLowerCase();
+      const isCorp = (state.corporate_accounts || []).some(a =>
+        (emailLow && String(a.email || '').trim().toLowerCase() === emailLow) ||
+        (nameLow && String(a.company_name || '').trim().toLowerCase() === nameLow)
+      );
+      if (isCorp) {
+        const badgeBtn = button('✓ Corporate Account', () => {
+          notice(client.name + ' is already in Corporate Accounts.');
+        });
+        badgeBtn.disabled = true;
+        badgeBtn.style.opacity = '0.85';
+        controls.push(badgeBtn);
+      } else {
+        controls.push(button('🏢 Add to Corporate Account', async () => {
+          let email = String(client.email || '').trim();
+          if (!email) {
+            const entered = prompt(`Enter the booking/billing email address for ${client.name} to add them as a Corporate Account:`);
+            if (!entered || !entered.trim()) return;
+            email = entered.trim();
+            try {
+              await api('client', { id: client.id, name: client.name, email, address: client.address || '' });
+            } catch (_) {}
+          }
+          const resp = await fetch('/api/corporate-accounts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ company_name: client.name, contact_name: '', email })
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.success) {
+            notice(data.error || 'Could not add client to Corporate Accounts.');
+            return;
+          }
+          state.corporate_accounts = data.corporate_accounts || state.corporate_accounts;
+          await load();
+          notice(`🏢 Added ${client.name} (${email}) to Corporate Accounts.`);
+        }));
+      }
+      controls.push(button('Edit client', () => fill($('client-form'), client)));
+    }
     controls.push(button(client.archived_at ? 'Restore client' : 'Delete client', async () => {
       if (!client.archived_at && !confirm('Delete ' + client.name + ' from the active client list? Existing invoices will stay in your records.')) return;
       await api(client.archived_at ? 'client-restore' : 'client-delete', {id:client.id});
@@ -426,6 +467,13 @@ function updatePaymentProfileOptions() {
 
 async function load() {
   Object.assign(state, await api());
+  try {
+    const corpRes = await fetch('/api/corporate-accounts');
+    if (corpRes.ok) {
+      const corpData = await corpRes.json();
+      state.corporate_accounts = corpData.corporate_accounts || [];
+    }
+  } catch (_) {}
   updateClientOptions(form.elements.client_id.value);
   updatePaymentProfileOptions();
   $('catalog').replaceChildren(option('', 'Select an item'),

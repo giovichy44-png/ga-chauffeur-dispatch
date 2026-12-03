@@ -164,7 +164,8 @@
 
       <button class="simple-tab-btn" data-tab="outbox">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-        Customer Emails &amp; Outbox
+        Sent Emails &amp; Outbox
+        <span class="tab-count-badge" id="badge-outbox-count">0</span>
       </button>
 
       <button class="simple-tab-btn" data-tab="corporate">
@@ -461,6 +462,10 @@
                     <input type="checkbox" id="f-include-vat" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
                     <span><strong>Add VAT (20%)</strong></span>
                   </label>
+                  <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #facc15; cursor: pointer;">
+                    <input type="checkbox" id="f-include-congestion" style="width: 16px; height: 16px; accent-color: #facc15;">
+                    <span><strong>London Congestion Charge (£18.00)</strong> <span id="f-congestion-hint" style="font-size:11px;font-weight:400;color:var(--text-muted);"></span></span>
+                  </label>
                 </div>
                 <div id="wrap-manual-price" style="display: none;">
                   <div class="form-group-grid two-col" style="gap: 10px; align-items: end;">
@@ -547,15 +552,16 @@
         <div class="outbox-card">
           <div class="outbox-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap;">
             <div>
-              <h2>Sent Customer Confirmations &amp; Tax Invoices</h2>
-              <p>Complete log of confirmations and invoices sent from <strong>enquiries@gachauffeurs.co.uk</strong> (every emailed invoice also sends a BCC copy to enquiries@gachauffeurs.co.uk).</p>
+              <h2>Sent Emails Folder (Confirmations, Arrivals, Allocations &amp; Invoices) <span id="outbox-count-summary" style="font-size:12px; color:var(--gold-accent); font-weight:600; margin-left:6px;"></span></h2>
+              <p>Complete Sent folder of every confirmation, arrival alert, chauffeur allocation email, and invoice sent from <strong>enquiries@gachauffeurs.co.uk</strong>. Click <strong>View Copy</strong> on any row to read the full sent message.</p>
             </div>
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <button type="button" class="pill-btn active" data-outbox-filter="ALL" onclick="setOutboxFilter('ALL', this)">All Sent</button>
-              <button type="button" class="pill-btn" data-outbox-filter="INVOICE" onclick="setOutboxFilter('INVOICE', this)">Invoices</button>
               <button type="button" class="pill-btn" data-outbox-filter="CONFIRMATION" onclick="setOutboxFilter('CONFIRMATION', this)">Confirmations</button>
               <button type="button" class="pill-btn" data-outbox-filter="ARRIVAL" onclick="setOutboxFilter('ARRIVAL', this)">Arrival Alerts</button>
-              <input type="search" id="outbox-search" placeholder="Filter by email, ref, or subject…" oninput="renderOutboxTable()" style="padding:6px 10px; font-size:12px; min-width:210px;">
+              <button type="button" class="pill-btn" data-outbox-filter="ALLOCATION" onclick="setOutboxFilter('ALLOCATION', this)">Allocations</button>
+              <button type="button" class="pill-btn" data-outbox-filter="INVOICE" onclick="setOutboxFilter('INVOICE', this)">Invoices</button>
+              <input type="search" id="outbox-search" placeholder="Filter by email, passenger, ref, or subject…" oninput="renderOutboxTable()" style="padding:6px 10px; font-size:12px; min-width:230px;">
             </div>
           </div>
 
@@ -619,6 +625,19 @@
               <h2 id="corp-form-title">🏢 Create Corporate Account</h2>
               <p>Approved corporate account emails bypass credit card payment on <strong>gachauffeurs.co.uk/book/</strong> and come straight to Dispatch to be invoiced after completion.</p>
             </div>
+          </div>
+          <div style="margin-top: 12px; padding: 12px; background: rgba(201, 184, 148, 0.08); border: 1px solid rgba(201, 184, 148, 0.35); border-radius: 8px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px;">
+            <div class="field" style="margin: 0; min-width: 180px; flex: 1;">
+              <label for="corp-import-filter" style="font-size: 11px; color: var(--gold-accent);">Search Existing Clients</label>
+              <input type="search" id="corp-import-filter" placeholder="Type client name (e.g. Holland Park)…" oninput="renderCorporateClientImportOptions()" autocomplete="off">
+            </div>
+            <div class="field" style="margin: 0; min-width: 240px; flex: 2;">
+              <label for="corp-import-select" style="font-size: 11px; color: var(--gold-accent);">Import from Clients List</label>
+              <select id="corp-import-select" onchange="fillCorporateFormFromClient()">
+                <option value="">Select an existing client…</option>
+              </select>
+            </div>
+            <button type="button" class="btn btn-gold" onclick="importSelectedClientToCorporate()">➕ Add Selected Client to Corporate</button>
           </div>
           <form id="corporate-account-form" onsubmit="submitCorporateAccount(event)" class="clean-form" style="margin-top: 14px;" autocomplete="off">
             <input type="hidden" id="corp-id" value="">
@@ -783,10 +802,16 @@
           </div>
         </div>
         <div id="eb-extra-stop-preview" style="display:none;background:rgba(14,165,233,0.12);border:1px solid rgba(56,189,248,0.45);border-radius:6px;padding:8px 10px;font-size:12px;color:#e0f2fe;"></div>
-        <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
-          <input type="checkbox" id="eb-include-vat" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
-          <span><strong>Include VAT (20%)</strong> on booking &amp; invoice</span>
-        </label>
+        <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:center;">
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
+            <input type="checkbox" id="eb-include-vat" checked style="width: 16px; height: 16px; accent-color: #c9b894;">
+            <span><strong>Include VAT (20%)</strong> on booking &amp; invoice</span>
+          </label>
+          <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #facc15; cursor: pointer;">
+            <input type="checkbox" id="eb-include-congestion" style="width: 16px; height: 16px; accent-color: #facc15;">
+            <span><strong>Include London Congestion Charge (£18.00)</strong></span>
+          </label>
+        </div>
         <div style="background: rgba(201, 184, 148, 0.08); border: 1px solid rgba(201, 184, 148, 0.35); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;">
           <div style="font-size: 11px; color: var(--gold); text-transform: uppercase; font-weight: 700;">Client Notification Preferences</div>
           <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; color: #edf0ea; cursor: pointer;">
@@ -1034,12 +1059,21 @@
       <div class="modal-body" id="booking-log-history"></div>
     </div>
   </div>
+  <div class="modal-backdrop" id="modal-view-email-copy" style="display:none;">
+    <div class="modal-box" style="max-width: 760px; width: 95%;">
+      <div class="modal-head">
+        <h3 id="email-copy-modal-title">Sent Email Copy</h3>
+        <button type="button" class="modal-x" onclick="closeModal('modal-view-email-copy')">Close</button>
+      </div>
+      <div class="modal-body" id="email-copy-modal-body" style="display:flex; flex-direction:column; gap:12px;"></div>
+    </div>
+  </div>
   <!-- Toast Notification Container -->
   <div class="toast-stack" id="toast-stack"></div>
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
   <div id="email-undo-bar" hidden aria-live="polite" role="status"></div>
-  <script src="app.js?v=dispatch-20261203b"></script>
+  <script src="app.js?v=dispatch-20261203c"></script>
 </body>
 </html>
