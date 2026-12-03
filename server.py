@@ -4034,6 +4034,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.handle_approve_extra_charge(booking_id, payload)
             return
 
+        if path.endswith("/reinstate"):
+            parts = path.split("/")
+            booking_id = parts[3]
+            self.handle_reinstate_booking(booking_id, payload)
+            return
+
         if path == "/api/bookings/clear-all":
             self.send_json({"error": "Bookings and history cannot be cleared."}, 409)
             return
@@ -5857,6 +5863,83 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "invoice_number": dispatch_invoices.number(invoice_id) if invoice_id else None,
         })
 
+    def handle_reinstate_booking(self, booking_id, payload):
+        conn = db.get_connection()
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        row = cursor.execute(
+            "SELECT * FROM bookings WHERE id = ? OR confirmation_code = ?",
+            (booking_id, booking_id),
+        ).fetchone()
+        if not row:
+            conn.close()
+            self.send_json({"error": "Booking not found."}, 404)
+            return
+        booking = dict(row)
+        real_id = booking["id"]
+        if booking.get("status") != "COMPLETED":
+            conn.close()
+            self.send_json({"error": "Only completed bookings can be reinstated."}, 409)
+            return
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        chauffeur_id = booking.get("chauffeur_id")
+        restored_status = "ASSIGNED" if chauffeur_id else "CONFIRMED"
+
+        cursor.execute(
+            "UPDATE bookings SET status = ?, pending_extra_charge = NULL, updated_at = ? WHERE id = ?",
+            (restored_status, now_str, real_id),
+        )
+
+        if chauffeur_id:
+            ch = cursor.execute("SELECT status, active_booking_id FROM chauffeurs WHERE id = ?", (chauffeur_id,)).fetchone()
+            if ch:
+                if not ch["active_booking_id"] or ch["active_booking_id"] == real_id:
+                    cursor.execute(
+                        "UPDATE chauffeurs SET trips_count = MAX(0, trips_count - 1), active_booking_id = ?, status = 'ON_TRIP' WHERE id = ?",
+                        (real_id, chauffeur_id),
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE chauffeurs SET trips_count = MAX(0, trips_count - 1) WHERE id = ?",
+                        (chauffeur_id,),
+                    )
+
+        # Keep sent/paid invoices untouched; put any unsent auto-draft back to draft/review or refresh corporate group
+        invoice_note = ""
+        grouped = cursor.execute(
+            "SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id = ?", (real_id,)
+        ).fetchone()
+        if grouped:
+            dispatch_invoices.refresh_corporate_invoice(conn, grouped["invoice_id"])
+            invoice_note = " Corporate draft invoice refreshed."
+        else:
+            inv = cursor.execute(
+                "SELECT id, delivery, manually_edited, checkout_session FROM invoices WHERE booking_id = ? AND archived_at IS NULL",
+                (real_id,),
+            ).fetchone()
+            if inv and inv["delivery"] in ("draft", "review") and not inv["manually_edited"] and not inv["checkout_session"]:
+                has_pay = cursor.execute("SELECT 1 FROM invoice_payments WHERE invoice_id = ? LIMIT 1", (inv["id"],)).fetchone()
+                if not has_pay:
+                    cursor.execute("UPDATE invoices SET delivery = 'draft' WHERE id = ?", (inv["id"],))
+                    invoice_note = " Unsent draft invoice held until re-completed."
+
+        self.log_booking_action(
+            conn, real_id, chauffeur_id, "BOOKING_REINSTATED", "Dispatch account",
+            f"Completed booking {booking['confirmation_code']} reinstated to {restored_status}.{invoice_note}",
+        )
+        conn.commit()
+        conn.close()
+
+        broadcast_event("booking_updated", {"booking_id": real_id, "status": restored_status, "reinstated": True})
+        self.send_json({
+            "success": True,
+            "booking_id": real_id,
+            "confirmation_code": booking["confirmation_code"],
+            "status": restored_status,
+            "message": f"Booking {booking['confirmation_code']} reinstated to {restored_status}.{invoice_note}",
+        })
+
     def handle_serve_manage_booking_page(self):
         html = """<!DOCTYPE html>
 <html lang="en">
@@ -6458,8 +6541,19 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             (booking_id,),
                         ).fetchall()
                     ]
+                    dropoff_act = cursor.execute(
+                        "SELECT lat, lng FROM action_logs WHERE booking_id = ? AND action IN ('DROPPED_OFF', 'COMPLETED') AND lat IS NOT NULL AND lng IS NOT NULL ORDER BY CASE WHEN action='DROPPED_OFF' THEN 0 ELSE 1 END, id DESC LIMIT 1",
+                        (booking_id,),
+                    ).fetchone()
+                    final_drop_pt = (
+                        (float(dropoff_act["lat"]), float(dropoff_act["lng"]))
+                        if dropoff_act
+                        else ((float(act_lat), float(act_lng)) if act_lat is not None and act_lng is not None else None)
+                    )
                     veh_cfg = VEHICLE_CONFIGS.get(normalize_vehicle_tier(final_booking.get("vehicle_class")), VEHICLE_CONFIGS["mercedes_s_class"])
-                    extra_eval = extra_stops_pricing.evaluate_extra_stop_charge(final_booking, veh_cfg, breadcrumbs=breadcrumbs)
+                    extra_eval = extra_stops_pricing.evaluate_extra_stop_charge(
+                        final_booking, veh_cfg, breadcrumbs=breadcrumbs, final_dropoff_coords=final_drop_pt
+                    )
                     if extra_eval and float(extra_eval.get("extra_charge_net") or 0) > 0:
                         pending_extra_charge = extra_eval
                         cursor.execute(

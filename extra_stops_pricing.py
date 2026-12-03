@@ -133,15 +133,16 @@ def _route_metrics(pickup, dropoff, stops=(), *, pickup_coords=None, dropoff_coo
     return road_miles, road_minutes, "estimated"
 
 
-def _analyze_gps_track(breadcrumbs, pickup_coords, dropoff_coords, maps_key=""):
-    """Compute actual GPS mileage, duration, and any unscheduled dwell stops."""
-    if not breadcrumbs or len(breadcrumbs) < 2:
-        return None
-    on_trip = [
-        b for b in breadcrumbs
-        if str(b.get("status") or "").upper() in ("ON_BOARD", "NEXT_STOP", "DROPPED_OFF", "COMPLETED", "")
-    ]
-    pts = on_trip if len(on_trip) >= 2 else breadcrumbs
+def _analyze_gps_track(breadcrumbs, pickup_coords, dropoff_coords, maps_key="", final_dropoff_coords=None):
+    """Compute actual GPS mileage, duration, mid-route dwell stops, and different final drop-off location."""
+    pts = []
+    if breadcrumbs:
+        on_trip = [
+            b for b in breadcrumbs
+            if str(b.get("status") or "").upper() in ("ON_BOARD", "NEXT_STOP", "DROPPED_OFF", "COMPLETED", "")
+        ]
+        pts = on_trip if len(on_trip) >= 2 else list(breadcrumbs)
+
     total_miles = 0.0
     for a, b in zip(pts, pts[1:]):
         seg = haversine_miles(a["latitude"], a["longitude"], b["latitude"], b["longitude"]) or 0.0
@@ -155,8 +156,8 @@ def _analyze_gps_track(breadcrumbs, pickup_coords, dropoff_coords, maps_key=""):
         except Exception:
             return None
 
-    t0 = _ts(pts[0].get("recorded_at"))
-    t1 = _ts(pts[-1].get("recorded_at"))
+    t0 = _ts(pts[0].get("recorded_at")) if pts else None
+    t1 = _ts(pts[-1].get("recorded_at")) if pts else None
     actual_minutes = round(max(0.0, (t1 - t0) / 60.0), 1) if (t0 is not None and t1 is not None) else round(total_miles * 2.85, 1)
 
     # Detect unscheduled dwell stops (> 2 min within 0.08 mi radius, > 0.35 mi from pickup & dropoff)
@@ -191,19 +192,45 @@ def _analyze_gps_track(breadcrumbs, pickup_coords, dropoff_coords, maps_key=""):
             anchor = pt
             anchor_t = t
 
+    # Detect dropping off at a different location than the booked drop-off (no manual stop needed)
+    actual_dropoff_pt = final_dropoff_coords
+    if actual_dropoff_pt is None and pts:
+        # Prefer the DROPPED_OFF breadcrumb if present, else the final recorded on-trip breadcrumb
+        dropped_pts = [p for p in pts if str(p.get("status") or "").upper() == "DROPPED_OFF"]
+        last_pt = dropped_pts[-1] if dropped_pts else pts[-1]
+        actual_dropoff_pt = (float(last_pt["latitude"]), float(last_pt["longitude"]))
+
+    different_dropoff = None
+    if actual_dropoff_pt and dropoff_coords:
+        dropoff_dev_mi = haversine_miles(
+            actual_dropoff_pt[0], actual_dropoff_pt[1], dropoff_coords[0], dropoff_coords[1]
+        )
+        if dropoff_dev_mi is not None and dropoff_dev_mi >= 0.35:
+            different_dropoff = {
+                "lat": actual_dropoff_pt[0],
+                "lng": actual_dropoff_pt[1],
+                "distance_from_booked_mi": round(dropoff_dev_mi, 2),
+                "address": _reverse_geocode(actual_dropoff_pt[0], actual_dropoff_pt[1], maps_key),
+            }
+
+    if not pts and not different_dropoff:
+        return None
+
     return {
         "actual_miles": round(total_miles, 2),
         "actual_minutes": actual_minutes,
         "detected_stops": detected_stops,
+        "different_dropoff": different_dropoff,
     }
 
 
-def evaluate_extra_stop_charge(booking, vehicle_cfg, breadcrumbs=None, maps_key=None):
+def evaluate_extra_stop_charge(booking, vehicle_cfg, breadcrumbs=None, maps_key=None, final_dropoff_coords=None):
     """
-    Detect extra stop(s) — either explicit booking stops or GPS-detected deviations —
-    and calculate the extra time & mileage surcharge using the current vehicle tariff.
+    Detect extra stop(s) or a different final drop-off location — whether booked stops
+    or automatically detected from chauffeur GPS without manual entry — and calculate
+    the extra time & mileage surcharge using the current vehicle tariff.
 
-    Returns a structured dict or None if no extra stop surcharge applies.
+    Returns a structured dict or None if no extra surcharge applies.
     """
     if maps_key is None:
         maps_key = os.environ.get("GOOGLE_MAPS_SERVER_KEY", "").strip()
@@ -236,41 +263,67 @@ def evaluate_extra_stop_charge(booking, vehicle_cfg, breadcrumbs=None, maps_key=
         direct_miles = float(booking.get("estimated_distance_mi") or 10.0)
         direct_minutes = float(booking.get("estimated_duration_min") or 30.0)
 
-    gps_info = _analyze_gps_track(breadcrumbs or [], p_coords, d_coords, maps_key=maps_key)
+    gps_info = _analyze_gps_track(
+        breadcrumbs or [], p_coords, d_coords, maps_key=maps_key, final_dropoff_coords=final_dropoff_coords
+    )
 
     stop_addresses = list(stops)
     detection_mode = "BOOKED_STOPS" if stops else ""
+    diff_dropoff = gps_info.get("different_dropoff") if gps_info else None
 
     if stops:
-        full_miles, full_minutes, full_src = _route_metrics(
+        full_miles, full_minutes, _ = _route_metrics(
             pickup, dropoff, stops, pickup_coords=p_coords, dropoff_coords=d_coords, maps_key=maps_key
         )
         if full_miles is None:
             full_miles = direct_miles
             full_minutes = direct_minutes
-        # If real GPS track was recorded and longer than the route estimate, prefer actual GPS
         if gps_info and gps_info["actual_miles"] > full_miles:
             full_miles = gps_info["actual_miles"]
             full_minutes = max(full_minutes, gps_info["actual_minutes"])
             detection_mode = "STOPS_AND_GPS"
+        if diff_dropoff:
+            stop_addresses.append(f"Actual drop-off: {diff_dropoff['address']} ({diff_dropoff['distance_from_booked_mi']:.1f} mi from booked drop-off)")
     elif gps_info:
         gps_extra_mi = gps_info["actual_miles"] - direct_miles
         gps_extra_min = gps_info["actual_minutes"] - direct_minutes
-        has_gps_stop = bool(gps_info["detected_stops"]) or (gps_extra_mi >= 1.5 and gps_extra_min >= 8.0)
+        has_gps_stop = (
+            bool(diff_dropoff)
+            or bool(gps_info["detected_stops"])
+            or (gps_extra_mi >= 1.5 and gps_extra_min >= 8.0)
+        )
         if not has_gps_stop:
             return None
         full_miles = gps_info["actual_miles"]
         full_minutes = gps_info["actual_minutes"]
-        stop_addresses = [s["address"] for s in gps_info["detected_stops"]] or [
-            f"Unscheduled route deviation (+{gps_extra_mi:.1f} mi)"
-        ]
-        detection_mode = "GPS_DETECTED"
+        # If dropped off at a different location and GPS breadcrumbs were sparse, calculate road distance to actual drop-off
+        if diff_dropoff:
+            alt_miles, alt_mins, _ = _route_metrics(
+                pickup, diff_dropoff["address"], (),
+                pickup_coords=p_coords,
+                dropoff_coords=(diff_dropoff["lat"], diff_dropoff["lng"]),
+                maps_key=maps_key,
+            )
+            if alt_miles is not None and alt_miles > full_miles:
+                full_miles = alt_miles
+                full_minutes = max(full_minutes, alt_mins or 0.0)
+            # Also account for extra leg from booked drop-off to actual drop-off if actual track went beyond direct route
+            extra_leg_road = round(diff_dropoff["distance_from_booked_mi"] * 1.32, 2)
+            if full_miles <= direct_miles + 0.2:
+                full_miles = round(direct_miles + extra_leg_road, 2)
+                full_minutes = round(direct_minutes + extra_leg_road * 2.85, 1)
+        stop_addresses = [s["address"] for s in gps_info["detected_stops"]]
+        if diff_dropoff:
+            stop_addresses.append(f"Actual drop-off: {diff_dropoff['address']} ({diff_dropoff['distance_from_booked_mi']:.1f} mi from booked drop-off)")
+        if not stop_addresses:
+            stop_addresses = [f"Unscheduled route deviation (+{max(0.0, gps_extra_mi):.1f} mi)"]
+        detection_mode = "DIFFERENT_DROPOFF_GPS" if diff_dropoff else "GPS_DETECTED"
     else:
         return None
 
     extra_miles = round(max(0.0, full_miles - direct_miles), 2)
     extra_minutes = round(max(0.0, full_minutes - direct_minutes), 1)
-    if not stops and extra_miles < 1.0 and extra_minutes < 5.0:
+    if not stops and not diff_dropoff and extra_miles < 1.0 and extra_minutes < 5.0:
         return None
 
     hourly_rate = float(vehicle_cfg.get("hourly_rate", 85.0))
@@ -282,8 +335,8 @@ def evaluate_extra_stop_charge(booking, vehicle_cfg, breadcrumbs=None, maps_key=
     excess_extra_miles = round(max(0.0, extra_miles - included_extra_miles), 2)
     mileage_charge = round(excess_extra_miles * excess_mile_rate, 2)
     extra_charge_net = round(time_charge + mileage_charge, 2)
-    # Minimum £15 extra stop fee when an explicit additional stop was added
-    if stops and extra_charge_net < 15.0:
+    # Minimum £15 extra stop / redirection fee when an explicit stop or different drop-off occurred
+    if (stops or diff_dropoff) and extra_charge_net < 15.0:
         extra_charge_net = 15.0
 
     has_vat = bool(float(booking.get("vat_amount") or 0) > 0 or float(booking.get("fare_amount") or 0) == 0)

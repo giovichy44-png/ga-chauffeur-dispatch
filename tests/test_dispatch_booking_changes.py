@@ -948,3 +948,51 @@ class DispatchBookingChanges(unittest.TestCase):
                     h_quiet.handle_live_action("BK-NOARR", {"action": "ARRIVED"})
                     self.assertFalse(h_quiet.send_json.call_args.args[0].get("arrival_email_sent"))
                     self.assertEqual(len(sent_calls), sent_before)
+
+                    # 9. Automatic detection of dropping off at a DIFFERENT location (no manual stop added!)
+                    with db.get_connection() as conn:
+                        conn.execute(
+                            """INSERT INTO bookings (
+                                id, confirmation_code, customer_name, customer_phone, customer_email,
+                                service_type, pickup_address, pickup_lat, pickup_lng,
+                                dropoff_address, dropoff_lat, dropoff_lng, pickup_datetime,
+                                vehicle_class, fare_amount, parking_fee, congestion_charge, vat_amount, total_fare,
+                                status, chauffeur_id, stops, send_booking_confirmation, send_arrival_notification, created_at, updated_at
+                            ) VALUES (
+                                'BK-DIFFDROP', 'GA-DIFF1', 'Redirect Client', '+447700900003', 'redirect@example.invalid',
+                                'Airport arrival', 'London City Airport, London E16 2PX', 51.5048, 0.0495,
+                                'The Bloomsbury Hotel, London WC1B 3NN', 51.5171, -0.1292, '2026-12-04 15:00',
+                                'mercedes_s_class', 165.0, 15.0, 18.0, 36.0, 234.0,
+                                'DROPPED_OFF', 'GA-CHF-03', '[]', 1, 1, '2026-12-03 10:00:00', '2026-12-03 10:00:00'
+                            )"""
+                        )
+                        # Chauffeur drove from LCA -> Bloomsbury -> 28 Dunstan Road NW11 and dropped off there
+                        for lat, lng, st, ts in (
+                            (51.5048, 0.0495, "ON_BOARD", "2026-12-04T15:05:00+00:00"),
+                            (51.5171, -0.1292, "ON_BOARD", "2026-12-04T15:40:00+00:00"),
+                            (51.5724, -0.2007, "DROPPED_OFF", "2026-12-04T16:15:00+00:00"),
+                        ):
+                            conn.execute(
+                                "INSERT INTO job_gps_breadcrumbs (booking_id, chauffeur_id, latitude, longitude, status, recorded_at) VALUES ('BK-DIFFDROP', 'GA-CHF-03', ?, ?, ?, ?)",
+                                (lat, lng, st, ts),
+                            )
+                        conn.commit()
+                    h_diff = make_handler()
+                    h_diff.handle_live_action("BK-DIFFDROP", {"action": "COMPLETED"})
+                    diff_pending = h_diff.send_json.call_args.args[0].get("pending_extra_charge")
+                    self.assertIsNotNone(diff_pending, "Must auto-detect different drop-off without manual stop")
+                    self.assertEqual(diff_pending["detection_mode"], "DIFFERENT_DROPOFF_GPS")
+                    self.assertGreater(diff_pending["extra_charge_net"], 25.0)
+
+                    # 10. Reinstate a completed booking (if completed by mistake) with zero customer emails
+                    sent_before_reinstate = len(sent_calls)
+                    h_rein = make_handler()
+                    h_rein.handle_reinstate_booking("BK-DIFFDROP", {})
+                    rein_body = h_rein.send_json.call_args.args[0]
+                    self.assertTrue(rein_body.get("success"))
+                    self.assertEqual(rein_body.get("status"), "ASSIGNED")
+                    self.assertEqual(len(sent_calls), sent_before_reinstate)
+                    with db.get_connection() as conn:
+                        row = conn.execute("SELECT status, pending_extra_charge FROM bookings WHERE id='BK-DIFFDROP'").fetchone()
+                        self.assertEqual(row["status"], "ASSIGNED")
+                        self.assertIsNone(row["pending_extra_charge"])

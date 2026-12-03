@@ -991,6 +991,7 @@ function runDispatchJobAction(bookingId, select) {
     duplicate: duplicateBooking,
     delete: id => changeBookingArchive(id, "delete"),
     restore: id => changeBookingArchive(id, "restore"),
+    reinstate: reinstateCompletedBooking,
     email: sendBookingConfirmationEmail,
     editInvoice: openBookingInvoice,
     invoice: requestTaxInvoice,
@@ -1139,6 +1140,7 @@ function renderCdsDispatchTable(filtered) {
             <option value="">Actions</option>
             <option value="allocate">Allocate chauffeur and vehicle</option>
             ${b.chauffeur_id ? '<option value="unallocate">Remove chauffeur (leave unallocated)</option>' : ''}
+            ${b.status === 'COMPLETED' ? '<option value="reinstate">↩️ Reinstate completed booking</option>' : ''}
             ${b.status === 'DELETED' ? '<option value="restore">Restore booking</option>' : `<option value="edit">Edit booking</option>
             <option value="duplicate">Duplicate booking</option>
             <option value="delete">Delete test booking</option>`}
@@ -1270,6 +1272,7 @@ function renderCdsDispatchTable(filtered) {
                 <span>£${fareVal} GBP</span>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;">
+                ${b.status === 'COMPLETED' ? `<button type="button" class="excel-act-btn gold" style="border-color:#38bdf8;background:#0c4a6e;color:#e0f2fe;" onclick="reinstateCompletedBooking('${b.id}')">↩️ Reinstate Booking</button>` : ''}
                 <button type="button" class="excel-act-btn" onclick="duplicateBooking('${b.id}')">Duplicate booking</button>
                 <button type="button" class="excel-act-btn" onclick="changeBookingArchive('${b.id}', '${b.status === 'DELETED' ? 'restore' : 'delete'}')">${b.status === 'DELETED' ? 'Restore booking' : 'Delete test booking'}</button>
                 <button type="button" class="excel-act-btn gold" onclick="openEditBookingModal('${b.id}')">✏️ Edit Booking</button>
@@ -1520,6 +1523,26 @@ async function approveExtraStopCharge(bookingId, decision) {
     loadData();
   } catch (err) {
     alert(err.message || 'Failed to resolve extra stop charge.');
+  }
+}
+
+async function reinstateCompletedBooking(bookingId) {
+  const b = App.bookings.find(x => x.id === bookingId);
+  const ref = b ? b.confirmation_code : bookingId;
+  if (!confirm(`Reinstate completed booking ${ref} back to active jobs? No email will be sent to the client.`)) return;
+  try {
+    const res = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}/reinstate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error || 'Could not reinstate booking.');
+    playStatusBlipSound();
+    showToast(`↩️ ${data.message || ('Booking ' + ref + ' reinstated to active jobs.')}`);
+    loadData();
+  } catch (err) {
+    alert(err.message || 'Failed to reinstate booking.');
   }
 }
 
