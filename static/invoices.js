@@ -103,12 +103,60 @@ async function sendInvoice(invoice) {
   const issue = invoiceSendIssue(invoice);
   if (issue) throw Error(issue);
   const resend = invoice.delivery === 'sent';
-  if (!confirm((resend ? 'Send another copy of ' : 'Send invoice ') + code(invoice.id) + ' to ' + invoice.client_email + '?')) return;
-  await api('send', {id:invoice.id, resend});
+  if (!confirm((resend ? 'Send another copy of ' : 'Send invoice ') + code(invoice.id) + ' to ' + invoice.client_email + '? (You will have 60 seconds to click Retrieve Email if needed.)')) return;
+  const res = await api('send', {id:invoice.id, resend, queue_for_undo:true});
   await load();
   const updated = state.invoices.find(row => row.id === invoice.id);
   if (!$('invoice-preview').hidden && updated) previewInvoice(updated);
-  notice('Invoice emailed with its PDF.');
+  if (res && res.queued) {
+    notice('Invoice queued (60s window) — click Retrieve Email below if sent by mistake.');
+    showInvoiceUndoBar(res);
+  } else {
+    notice('Invoice emailed with its PDF.');
+  }
+}
+
+let invUndoTimer = null;
+function showInvoiceUndoBar(q) {
+  let bar = document.getElementById('inv-email-undo-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'inv-email-undo-bar';
+    bar.style.cssText = 'position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9999;max-width:620px;width:calc(100% - 28px);background:#17211c;color:#fff;border:2px solid #c9b894;border-radius:10px;padding:12px 16px;box-shadow:0 12px 32px rgba(0,0,0,.45);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px;';
+    document.body.append(bar);
+  }
+  const render = () => {
+    const rem = Math.max(0, Math.ceil((q.send_after || 0) - Date.now() / 1000));
+    if (rem <= 0) {
+      clearInterval(invUndoTimer);
+      bar.remove();
+      load().catch(() => {});
+      return;
+    }
+    bar.innerHTML = `<span>⏳ Sending invoice <strong>${q.reference || ''}</strong> to <strong>${q.recipient || ''}</strong> in <strong style="color:#e8d6ad;">${rem}s</strong>…</span>
+      <span style="display:flex;gap:8px;">
+        <button type="button" id="inv-btn-retrieve" style="background:#dc2626;color:#fff;border:1px solid #ef4444;border-radius:6px;padding:6px 12px;font-weight:700;cursor:pointer;">↩️ Retrieve Email</button>
+        <button type="button" id="inv-btn-sendnow" style="background:#334155;color:#fff;border:1px solid #64748b;border-radius:6px;padding:6px 10px;cursor:pointer;">Send Now</button>
+      </span>`;
+    bar.querySelector('#inv-btn-retrieve').onclick = async () => {
+      const r = await fetch('/api/emails/retrieve', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:q.queue_id}) });
+      const d = await r.json();
+      clearInterval(invUndoTimer);
+      bar.remove();
+      notice(r.ok ? (d.message || 'Invoice email retrieved before sending!') : (d.error || 'Could not retrieve email.'));
+      load().catch(() => {});
+    };
+    bar.querySelector('#inv-btn-sendnow').onclick = async () => {
+      await fetch('/api/emails/send-now', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id:q.queue_id}) });
+      clearInterval(invUndoTimer);
+      bar.remove();
+      notice('Invoice emailed now.');
+      load().catch(() => {});
+    };
+  };
+  clearInterval(invUndoTimer);
+  render();
+  invUndoTimer = setInterval(render, 1000);
 }
 
 function previewInvoice(invoice) {

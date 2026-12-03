@@ -1692,6 +1692,193 @@ def send_tracked_email(to_email, subject, html_content, text_content="", *, cate
     return ok, note
 
 
+EMAIL_UNDO_WINDOW_SECONDS = int(os.environ.get("EMAIL_UNDO_WINDOW_SECONDS", "60") or 60)
+
+
+def enqueue_undoable_email(
+    to_email, subject, html_content, text_content="", *,
+    category="CONFIRMATION", reference="", booking_id=None, invoice_id=None,
+    confirmation_id=None, sent_email_id=None, reply_to=None,
+    pdf_attachment=None, archive_bcc=None, delay_seconds=None,
+):
+    delay = EMAIL_UNDO_WINDOW_SECONDS if delay_seconds is None else max(5, int(delay_seconds))
+    qid = f"QEM-{uuid.uuid4().hex[:14]}"
+    now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+    send_after = time.time() + delay
+    pdf_name, pdf_b64 = (None, None)
+    if pdf_attachment:
+        pdf_name = str(pdf_attachment[0])
+        pdf_b64 = base64.b64encode(pdf_attachment[1]).decode("ascii")
+    with db.get_connection() as conn:
+        conn.execute(
+            """INSERT INTO queued_emails (
+                   id, category, reference, booking_id, invoice_id, confirmation_id, sent_email_id,
+                   recipient, subject, html_content, text_content, reply_to, archive_bcc,
+                   pdf_filename, pdf_b64, status, created_at, send_after
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)""",
+            (
+                qid, category, str(reference or ""), booking_id, invoice_id, confirmation_id, sent_email_id,
+                str(to_email or ""), str(subject or ""), str(html_content or ""), str(text_content or ""),
+                reply_to, archive_bcc, pdf_name, pdf_b64, now_ts, send_after,
+            ),
+        )
+        conn.commit()
+    return {"queue_id": qid, "send_after": send_after, "delay_seconds": delay}
+
+
+def list_active_queued_emails(conn):
+    now = time.time()
+    try:
+        rows = conn.execute(
+            """SELECT id, category, reference, booking_id, invoice_id, confirmation_id, sent_email_id,
+                      recipient, subject, status, created_at, send_after
+               FROM queued_emails
+               WHERE status = 'QUEUED'
+               ORDER BY send_after ASC"""
+        ).fetchall()
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        item = dict(r)
+        item["seconds_remaining"] = max(0, int(math.ceil(float(item["send_after"]) - now)))
+        out.append(item)
+    return out
+
+
+def process_queued_emails_once():
+    now = time.time()
+    due_ids = []
+    with db.get_connection() as conn:
+        try:
+            due_ids = [
+                r["id"] for r in conn.execute(
+                    "SELECT id FROM queued_emails WHERE status = 'QUEUED' AND send_after <= ? ORDER BY send_after ASC LIMIT 20",
+                    (now,),
+                ).fetchall()
+            ]
+        except Exception:
+            return 0
+    processed = 0
+    for qid in due_ids:
+        row_data = None
+        with db.get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            claimed = conn.execute(
+                "UPDATE queued_emails SET status = 'SENDING' WHERE id = ? AND status = 'QUEUED'",
+                (qid,),
+            )
+            if claimed.rowcount:
+                row_data = dict(conn.execute("SELECT * FROM queued_emails WHERE id = ?", (qid,)).fetchone())
+            conn.commit()
+        if not row_data:
+            continue
+        attachment = None
+        if row_data.get("pdf_filename") and row_data.get("pdf_b64"):
+            try:
+                attachment = (row_data["pdf_filename"], base64.b64decode(row_data["pdf_b64"]))
+            except Exception:
+                attachment = None
+        ok, note = send_tracked_email(
+            row_data["recipient"], row_data["subject"], row_data["html_content"], row_data["text_content"],
+            category=row_data.get("category") or "CONFIRMATION",
+            reference=row_data.get("reference") or "",
+            booking_id=row_data.get("booking_id"),
+            invoice_id=row_data.get("invoice_id"),
+            reply_to=row_data.get("reply_to"),
+            pdf_attachment=attachment,
+            archive_bcc=row_data.get("archive_bcc"),
+        )
+        track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+        now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE queued_emails SET status = ?, sent_at = ? WHERE id = ?",
+                ("SENT" if ok else "FAILED", now_str, qid),
+            )
+            if row_data.get("confirmation_id"):
+                conn.execute(
+                    """UPDATE confirmations
+                       SET status = ?, tracking_token = ?, resend_email_id = ?, delivered_at = ?, sent_at = ?
+                       WHERE id = ?""",
+                    ("DELIVERED" if ok else "FAILED", track_meta.get("tracking_token"),
+                     track_meta.get("resend_email_id"), track_meta.get("delivered_at"),
+                     now_str, row_data["confirmation_id"]),
+                )
+            if row_data.get("sent_email_id"):
+                conn.execute(
+                    """UPDATE sent_emails
+                       SET status = ?, detail = ?, tracking_token = ?, resend_email_id = ?, delivered_at = ?, sent_at = ?
+                       WHERE id = ?""",
+                    ("DELIVERED" if ok else "FAILED", str(note or "")[:300],
+                     track_meta.get("tracking_token"), track_meta.get("resend_email_id"),
+                     track_meta.get("delivered_at"), now_str, row_data["sent_email_id"]),
+                )
+            if row_data.get("invoice_id"):
+                conn.execute(
+                    "UPDATE invoices SET delivery = ? WHERE id = ? AND delivery = 'queued'",
+                    ("sent" if ok else "failed", row_data["invoice_id"]),
+                )
+            conn.commit()
+        processed += 1
+    return processed
+
+
+def retrieve_queued_email(target_id, actor=None):
+    tid = str(target_id or "").strip()
+    if not tid:
+        return {"error": "Missing email ID."}, 400
+    sent_email_num = None
+    if tid.startswith("SENT-") and tid[5:].isdigit():
+        sent_email_num = int(tid[5:])
+    now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT * FROM queued_emails
+               WHERE id = ? OR confirmation_id = ? OR (? IS NOT NULL AND sent_email_id = ?)
+               ORDER BY created_at DESC LIMIT 1""",
+            (tid, tid, sent_email_num, sent_email_num),
+        ).fetchone()
+        if not row:
+            return {"error": "This email has already left the server and been delivered, so it cannot be retrieved. You can send a polite Disregard Notice instead."}, 409
+        item = dict(row)
+        if item["status"] != "QUEUED":
+            return {"error": "This email has already been transmitted to the recipient's mail server and can no longer be retrieved."}, 409
+        updated = conn.execute(
+            "UPDATE queued_emails SET status = 'RETRIEVED', cancelled_at = ? WHERE id = ? AND status = 'QUEUED'",
+            (now_str, item["id"]),
+        )
+        if not updated.rowcount:
+            return {"error": "This email has already been sent and can no longer be retrieved."}, 409
+        if item.get("confirmation_id"):
+            conn.execute("UPDATE confirmations SET status = 'RETRIEVED' WHERE id = ?", (item["confirmation_id"],))
+        if item.get("sent_email_id"):
+            conn.execute(
+                "UPDATE sent_emails SET status = 'RETRIEVED', detail = 'Retrieved before sending' WHERE id = ?",
+                (item["sent_email_id"],),
+            )
+        if item.get("invoice_id"):
+            conn.execute("UPDATE invoices SET delivery = 'draft' WHERE id = ? AND delivery = 'queued'", (item["invoice_id"],))
+        record_user_audit(
+            conn, actor, "EMAIL_RETRIEVED", "email", item.get("reference") or item["id"],
+            f"Retrieved {item.get('category', 'EMAIL')} to {item.get('recipient')} before sending.",
+        )
+        conn.commit()
+    broadcast_event("email_status_update", {
+        "queue_id": item["id"], "event": "RETRIEVED", "reference": item.get("reference") or "",
+        "recipient": item.get("recipient") or "", "message": f"Email {item.get('reference') or ''} to {item.get('recipient')} retrieved before sending.",
+    })
+    return {
+        "success": True,
+        "retrieved": True,
+        "queue_id": item["id"],
+        "recipient": item.get("recipient"),
+        "reference": item.get("reference"),
+        "message": f"Email to {item.get('recipient')} retrieved before leaving the server — the customer will NOT receive it.",
+    }, 200
+
+
 def poll_resend_email_statuses():
     """Check Resend API for delivery & open events on recent emails (no external webhook setup needed)."""
     res_key = get_configured_resend_key()
@@ -2890,6 +3077,11 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.wfile.write(pdf_bytes)
             return
 
+        if path == "/api/emails/queued":
+            with db.get_connection() as conn:
+                self.send_json({"queued_emails": list_active_queued_emails(conn)}, cache_control="no-store")
+            return
+
         if path == "/api/dispatch/fleet":
             with db.get_connection() as conn:
                 profiles = conn.execute("""SELECT id,name,phone,email,pco_license,call_sign,docs_verified,fleet_vehicle_id,photo_jpeg
@@ -3705,6 +3897,55 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     invoice_id = int(payload.get("id") or 0)
                     archive_bcc = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
                     inv_code = dispatch_invoices.number(invoice_id)
+                    if payload.get("queue_for_undo") is True:
+                        with db.get_connection() as iconn:
+                            iconn.execute("BEGIN IMMEDIATE")
+                            irow = iconn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+                            if not irow or irow["archived_at"]:
+                                self.send_json({"error": "Restore the deleted invoice before emailing it."}, 409)
+                                return
+                            resend_flag = payload.get("resend") is True
+                            allowed = ("draft", "queued", "failed", "sending", "sent") if resend_flag else ("draft", "queued", "failed", "sending")
+                            if irow["delivery"] not in allowed or irow["delivery"] == "sending":
+                                self.send_json({"error": "This invoice is already sent or requires review."}, 409)
+                                return
+                            if irow["booking_id"]:
+                                bk = iconn.execute("SELECT status FROM bookings WHERE id=?", (irow["booking_id"],)).fetchone()
+                                if not bk or bk["status"] != "COMPLETED":
+                                    self.send_json({"error": "Complete the booking and review its final charges before sending."}, 409)
+                                    return
+                            inv = dispatch_invoices.annotate(iconn, irow)
+                            settings = dispatch_invoices.preferences(iconn)
+                            if not dispatch_invoices.EMAIL.fullmatch(inv["client_email"]):
+                                self.send_json({"error": "A valid client email address is required."}, 400)
+                                return
+                            eff_settings = dispatch_invoices.profile_settings(settings, inv.get("payment_profile") or "primary")
+                            link = eff_settings.get("card_link") or invoice_card_url(inv)
+                            attachment = (inv_code + ".pdf", invoice_pdf.build(inv, settings, link))
+                            cname = inv["client_name"] or "Customer"
+                            body = (f"<p>Dear {html.escape(cname)},</p><p>Please find attached your invoice for chauffeur services.</p>"
+                                    "<p>Best regards,<br>GA Chauffeur Services</p>")
+                            plain = f"Dear {cname},\n\nPlease find attached your invoice for chauffeur services.\n\nBest regards,\nGA Chauffeur Services"
+                            subj = f"GA Chauffeurs invoice {inv_code}" + (" (Resent)" if resend_flag else "")
+                            now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+                            iconn.execute("UPDATE invoices SET delivery='queued' WHERE id=?", (invoice_id,))
+                            se_id = iconn.execute(
+                                """INSERT INTO sent_emails(category, reference, invoice_id, booking_id, recipient, subject, status, detail, sent_at)
+                                   VALUES ('INVOICE', ?, ?, ?, ?, ?, 'QUEUED', ?, ?)""",
+                                (inv_code, invoice_id, irow["booking_id"], inv["client_email"], subj,
+                                 f"Queued ({EMAIL_UNDO_WINDOW_SECONDS}s undo window)", now_ts),
+                            ).lastrowid
+                            record_user_audit(iconn, actor, "INVOICE_QUEUED", "invoice", inv_code,
+                                              f"Queued invoice email to {inv['client_email']} ({EMAIL_UNDO_WINDOW_SECONDS}s undo window)")
+                            iconn.commit()
+                        qmeta = enqueue_undoable_email(
+                            inv["client_email"], subj, body, plain,
+                            category="INVOICE", reference=inv_code, booking_id=irow["booking_id"],
+                            invoice_id=invoice_id, sent_email_id=se_id,
+                            pdf_attachment=attachment, archive_bcc=archive_bcc,
+                        )
+                        self.send_json({"success": True, "queued": True, **qmeta, "recipient": inv["client_email"], "reference": inv_code})
+                        return
                     def send_invoice_with_copy(to_email, subject, body, plain="", *, pdf_attachment=None):
                         return send_tracked_email(
                             to_email, subject, body, plain,
@@ -4051,6 +4292,73 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             self.handle_resend_confirmation(payload)
             return
 
+        if path == "/api/emails/retrieve":
+            actor = resolve_auth_user(self.headers)
+            res, status = retrieve_queued_email((payload or {}).get("id"), actor=actor)
+            self.send_json(res, status)
+            return
+
+        if path == "/api/emails/send-now":
+            tid = str((payload or {}).get("id") or "").strip()
+            sent_email_num = int(tid[5:]) if tid.startswith("SENT-") and tid[5:].isdigit() else None
+            with db.get_connection() as conn:
+                conn.execute(
+                    """UPDATE queued_emails SET send_after = 0
+                       WHERE status = 'QUEUED' AND (id = ? OR confirmation_id = ? OR (? IS NOT NULL AND sent_email_id = ?))""",
+                    (tid, tid, sent_email_num, sent_email_num),
+                )
+                conn.commit()
+            processed = process_queued_emails_once()
+            self.send_json({"success": True, "sent_now": processed})
+            return
+
+        if path == "/api/emails/disregard":
+            recipient = str((payload or {}).get("recipient") or "").strip()
+            ref = str((payload or {}).get("reference") or "").strip()
+            orig_subj = str((payload or {}).get("subject") or "").strip()
+            booking_id = (payload or {}).get("booking_id") or None
+            if not recipient or "@" not in recipient:
+                self.send_json({"error": "Valid recipient email required."}, 400)
+                return
+            subj = f"Please disregard previous email · {ref}" if ref else "Please disregard our previous email"
+            html_body = (
+                f"<div style='font:15px/1.55 Arial,sans-serif;color:#17211c;max-width:560px;margin:auto;padding:20px;'>"
+                f"<p>Dear Client,</p>"
+                f"<p>Please disregard our previous email"
+                + (f" regarding booking <strong>{html.escape(ref)}</strong>" if ref else "")
+                + (f" (<em>{html.escape(orig_subj)}</em>)" if orig_subj else "")
+                + ", which was sent in error.</p>"
+                f"<p>We apologise for any inconvenience. If you have any questions, please contact us on "
+                f"<a href='tel:{COMPANY_PHONE}'>{COMPANY_PHONE}</a> or reply to this email.</p>"
+                f"<p>Kind regards,<br><strong>{COMPANY_NAME}</strong></p></div>"
+            )
+            text_body = (
+                f"Dear Client,\n\nPlease disregard our previous email"
+                + (f" regarding {ref}" if ref else "")
+                + ", which was sent in error.\n\nWe apologise for any inconvenience.\n\n"
+                f"Kind regards,\n{COMPANY_NAME}\n{COMPANY_PHONE}"
+            )
+            ok, note = send_tracked_email(
+                recipient, subj, html_body, text_body,
+                category="CONFIRMATION", reference=ref, booking_id=booking_id,
+            )
+            if not ok:
+                self.send_json({"error": f"Could not send disregard notice: {note}"}, 502)
+                return
+            now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+            track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+            if booking_id:
+                with db.get_connection() as conn:
+                    conn.execute(
+                        """INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
+                           VALUES (?, ?, 'EMAIL', ?, ?, ?, 'DELIVERED', ?, ?, ?, ?)""",
+                        (f"CNF-{uuid.uuid4().hex[:10]}", booking_id, recipient, subj, text_body, now_str,
+                         track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at")),
+                    )
+                    conn.commit()
+            self.send_json({"success": True, "recipient": recipient, "message": f"Disregard notice sent to {recipient}."})
+            return
+
         if path == "/api/chauffeurs/status":
             self.handle_update_chauffeur_status(payload)
             return
@@ -4238,6 +4546,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         except Exception:
             recent_email_events = []
         current_user = resolve_auth_user(self.headers) or {"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin", "role": "admin"}
+        queued_emails = list_active_queued_emails(conn)
         conn.close()
         self.send_json({
             "bookings": bookings,
@@ -4248,6 +4557,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "pending_alerts": pending_alerts,
             "delay_alerts": delay_alerts,
             "recent_email_events": recent_email_events,
+            "queued_emails": queued_emails,
             "corporate_accounts": corporate_accounts,
             "current_user": {
                 "username": current_user.get("username"),
@@ -5297,13 +5607,20 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         conn.close()
         broadcast_event("booking_updated", {"booking_id": real_id})
         confirmation_sent = False
+        queued_meta = None
         if payload.get("send_confirmation") is True:
-            _, status = self._send_booking_confirmation(real_id, {"recipient_email": customer_email})
+            conf_resp, status = self._send_booking_confirmation(real_id, {
+                "recipient_email": customer_email,
+                "queue_for_undo": bool(payload.get("queue_for_undo")),
+            })
             confirmation_sent = status == 200
+            if isinstance(conf_resp, dict) and conf_resp.get("queued"):
+                queued_meta = conf_resp
         self.send_json({
             "success": True,
             "booking_id": real_id,
             "confirmation_sent": confirmation_sent,
+            "queued_email": queued_meta,
             "corporate_account": corporate_account_saved
         })
 
@@ -5405,9 +5722,35 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             chauffeur=chauffeur_dict, customer_email=recipient
         )
 
-        ok, note = self.send_customer_confirmation(conn, real_id, recipient, subject, html_body, text_body)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cnf_id = f"CNF-{uuid.uuid4().hex}"
+        if isinstance(payload, dict) and payload.get("queue_for_undo") is True:
+            try:
+                attachment = self.booking_pdf_attachment(conn, real_id)
+            except (LookupError, OSError, ValueError) as error:
+                conn.close()
+                return {"error": f"Could not prepare the booking confirmation PDF: {error}"}, 500
+            cursor.execute("""
+                INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
+                VALUES (?, ?, 'EMAIL', ?, ?, ?, 'QUEUED', ?)
+            """, (cnf_id, real_id, recipient, subject, text_body, now_str))
+            conn.commit()
+            conn.close()
+            qmeta = enqueue_undoable_email(
+                recipient, subject, html_body, text_body,
+                category="CONFIRMATION", reference=code, booking_id=real_id,
+                confirmation_id=cnf_id, pdf_attachment=attachment,
+            )
+            return {
+                "success": True,
+                "queued": True,
+                "confirmation_id": cnf_id,
+                "recipient": recipient,
+                "reference": code,
+                **qmeta,
+            }, 200
+
+        ok, note = self.send_customer_confirmation(conn, real_id, recipient, subject, html_body, text_body)
         track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
         cursor.execute("""
             INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
@@ -7520,6 +7863,27 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                         parking_fee=booking["parking_fee"], dropoff_fee=booking["dropoff_fee"],
                         congestion_charge=booking["congestion_charge"], customer_email=booking["customer_email"],
                         stops=journey_stops.load(booking.get("stops")))
+            if payload.get("queue_for_undo") is True:
+                attachment = None
+                if attach_confirmation:
+                    try:
+                        attachment = self.booking_pdf_attachment(conn, booking["id"])
+                    except Exception:
+                        attachment = None
+                cursor.execute("""
+                INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
+                VALUES (?, ?, 'EMAIL', ?, ?, ?, 'QUEUED', ?)
+                """, (new_id, conf["booking_id"], conf["recipient"], resent_subject, conf["content"], now_str))
+                conn.commit()
+                conn.close()
+                ref_code = booking["confirmation_code"] if b_row else ""
+                qmeta = enqueue_undoable_email(
+                    conf["recipient"], resent_subject, html_body or f"<pre>{html.escape(conf['content'])}</pre>", conf["content"],
+                    category="CONFIRMATION", reference=ref_code, booking_id=conf["booking_id"],
+                    confirmation_id=new_id, pdf_attachment=attachment,
+                )
+                self.send_json({"success": True, "queued": True, "confirmation_id": new_id, "recipient": conf["recipient"], "reference": ref_code, **qmeta})
+                return
             if attach_confirmation:
                 ok, delivery_note = self.send_customer_confirmation(conn, booking["id"], conf["recipient"], resent_subject, html_body, conf["content"])
             else:
@@ -7936,6 +8300,16 @@ def run_server(port=PORT):
             time.sleep(60)
 
     threading.Thread(target=monitor_email_delivery_status, daemon=True).start()
+
+    def process_queued_emails_worker():
+        while True:
+            try:
+                process_queued_emails_once()
+            except Exception as error:
+                print("[Email queue] " + type(error).__name__, flush=True)
+            time.sleep(1)
+
+    threading.Thread(target=process_queued_emails_worker, daemon=True).start()
 
     def keep_render_awake():
         """Send periodic external HTTP requests through the public domain so Render's edge proxy never spins down the service."""

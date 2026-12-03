@@ -996,3 +996,20 @@ class DispatchBookingChanges(unittest.TestCase):
                         row = conn.execute("SELECT status, pending_extra_charge FROM bookings WHERE id='BK-DIFFDROP'").fetchone()
                         self.assertEqual(row["status"], "ASSIGNED")
                         self.assertIsNone(row["pending_extra_charge"])
+
+                    # 11. 60-second Retrieve / Unsend Email queue cancels before transmission
+                    sent_before_q = len(sent_calls)
+                    qmeta = server.enqueue_undoable_email(
+                        "client@example.invalid", "Test Queued", "<p>Hi</p>", "Hi",
+                        category="CONFIRMATION", reference="GA-DIFF1", booking_id="BK-DIFFDROP", delay_seconds=60
+                    )
+                    self.assertEqual(len(sent_calls), sent_before_q)
+                    ret_body, ret_status = server.retrieve_queued_email(qmeta["queue_id"])
+                    self.assertEqual(ret_status, 200)
+                    self.assertTrue(ret_body.get("retrieved"))
+                    # Even after worker runs, retrieved email is NEVER sent
+                    with db.get_connection() as conn:
+                        conn.execute("UPDATE queued_emails SET send_after = 0 WHERE id = ?", (qmeta["queue_id"],))
+                        conn.commit()
+                    server.process_queued_emails_once()
+                    self.assertEqual(len(sent_calls), sent_before_q)

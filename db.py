@@ -327,6 +327,32 @@ def init_db():
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_job_gps_booking ON job_gps_breadcrumbs (booking_id, id)")
 
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS queued_emails (
+        id TEXT PRIMARY KEY,
+        category TEXT NOT NULL DEFAULT 'CONFIRMATION',
+        reference TEXT NOT NULL DEFAULT '',
+        booking_id TEXT,
+        invoice_id INTEGER,
+        confirmation_id TEXT,
+        sent_email_id INTEGER,
+        recipient TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        html_content TEXT NOT NULL,
+        text_content TEXT NOT NULL,
+        reply_to TEXT,
+        archive_bcc TEXT,
+        pdf_filename TEXT,
+        pdf_b64 TEXT,
+        status TEXT NOT NULL DEFAULT 'QUEUED',
+        created_at TEXT NOT NULL,
+        send_after REAL NOT NULL,
+        cancelled_at TEXT,
+        sent_at TEXT
+    )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_queued_emails_status ON queued_emails (status, send_after)")
+
     for tbl_name in ("confirmations", "sent_emails"):
         t_cols = {row["name"] for row in cursor.execute(f"PRAGMA table_info({tbl_name})")}
         for cname, ctype in (

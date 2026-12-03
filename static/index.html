@@ -53,7 +53,12 @@
   .email-status-opened{background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(16,185,129,.5)}
   .email-status-delivered{background:rgba(56,189,248,.16);color:#7dd3fc;border:1px solid rgba(56,189,248,.45)}
   .email-status-sent{background:rgba(245,158,11,.16);color:#fcd34d;border:1px solid rgba(245,158,11,.4)}
+  .email-status-queued{background:rgba(245,158,11,.22);color:#fde68a;border:1px solid #f59e0b}
+  .email-status-retrieved{background:rgba(148,163,184,.18);color:#cbd5e1;border:1px solid rgba(148,163,184,.45)}
   .email-status-failed{background:rgba(239,68,68,.18);color:#fca5a5;border:1px solid rgba(239,68,68,.5)}
+  #email-undo-bar{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:10050;max-width:680px;width:calc(100% - 28px);background:#171f1b;border:2px solid #f59e0b;border-radius:10px;padding:12px 16px;box-shadow:0 14px 40px rgba(0,0,0,.65);display:flex;flex-direction:column;gap:8px;color:#edf0ea}
+  #email-undo-bar[hidden]{display:none!important}
+  .email-undo-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:13px}
   @media(max-width:600px){
     #modal-edit-booking .modal-box{width:100%;max-width:none!important;margin:0}
     .edit-booking-fields{grid-template-columns:minmax(0,1fr)}
@@ -1034,6 +1039,7 @@
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
-  <script src="app.js?v=dispatch-20261203"></script>
+  <div id="email-undo-bar" hidden aria-live="polite" role="status"></div>
+  <script src="app.js?v=dispatch-20261203b"></script>
 </body>
 </html>

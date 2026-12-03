@@ -506,9 +506,11 @@ async function loadData() {
       App.driverMessages = data.driver_messages || [];
       App.pendingAlerts = data.pending_alerts || [];
       App.delayAlerts = [];
+      App.queuedEmails = data.queued_emails || [];
       if (data.current_user) App.currentUser = data.current_user;
       applyAdminRoleVisibility();
       checkEmailTrackingEvents(data.recent_email_events || []);
+      renderEmailUndoBar();
       enableDispatchPush(document.getElementById('dispatch-phone-push'), true);
       updateCustomerUnread(data.unread_customer_messages || 0);
     } else {
@@ -1309,17 +1311,21 @@ async function sendBookingConfirmationEmail(bookingId) {
     alert('Please enter a valid email address.');
     return;
   }
-  showToast(`✉️ Sending confirmation email for ${b.confirmation_code}...`);
+  showToast(`⏳ Queuing confirmation email for ${b.confirmation_code} (60s retrieve window)…`);
   try {
     const res = await fetch(`/api/bookings/${bookingId}/send-confirmation`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient_email: recipient })
+      body: JSON.stringify({ recipient_email: recipient, queue_for_undo: true })
     });
     const data = await res.json();
     if (data.success) {
       playStatusBlipSound();
-      showToast(`✅ Booking Confirmation sent to ${data.recipient}!`);
+      if (data.queued) {
+        showToast(`⏳ Confirmation for ${b.confirmation_code} queued (${data.delay_seconds || 60}s) — click "Retrieve Email" to cancel before sending.`);
+      } else {
+        showToast(`✅ Booking Confirmation sent to ${data.recipient}!`);
+      }
       loadData();
     } else {
       alert(data.error || 'Could not send confirmation email');
@@ -1428,6 +1434,7 @@ async function submitEditBooking(e) {
   const payload = {
     stops: editStops.values(),
     send_confirmation: sendConf,
+    queue_for_undo: sendConf,
     pickup_datetime: document.getElementById('eb-datetime').value.replace('T', ' '),
     vehicle_class: document.getElementById('eb-vehicle').value,
     customer_name: document.getElementById('eb-name').value,
@@ -1459,7 +1466,10 @@ async function submitEditBooking(e) {
     if (data.success) {
       closeModal('modal-edit-booking');
       const corpMsg = data.corporate_account ? ` Corporate account saved for ${data.corporate_account.company_name}.` : '';
-      showToast((payload.send_confirmation ? (data.confirmation_sent ? 'Saved and confirmation sent.' : 'Saved. Confirmation could not be sent.') : 'Saved without emailing.') + corpMsg);
+      const msgTxt = payload.send_confirmation
+        ? (data.queued_email ? `Saved — confirmation queued (${data.queued_email.delay_seconds || 60}s window to Retrieve Email).` : (data.confirmation_sent ? 'Saved and confirmation sent.' : 'Saved. Confirmation could not be sent.'))
+        : 'Saved without emailing.';
+      showToast(msgTxt + corpMsg);
       loadData();
     } else {
       alert(data.error || 'Could not update booking');
@@ -3093,15 +3103,30 @@ function renderOutboxTable() {
     return;
   }
 
+  const queuedById = new Map();
+  for (const q of (App.queuedEmails || [])) {
+    if (q.confirmation_id) queuedById.set(q.confirmation_id, q);
+    if (q.sent_email_id) queuedById.set('SENT-' + q.sent_email_id, q);
+    queuedById.set(q.id, q);
+  }
+
   tbody.innerHTML = rows.map(c => {
     const rawStatus = String(c.delivery_status || c.status || '').toUpperCase();
+    const qMatch = queuedById.get(c.id);
+    const isQueued = Boolean(qMatch) || rawStatus === 'QUEUED';
+    const isRetrieved = rawStatus === 'RETRIEVED';
     const isFailed = rawStatus.includes('FAIL') || rawStatus === 'BOUNCED';
-    const isOpened = rawStatus === 'OPENED' || Boolean(c.opened_at) || Number(c.open_count || 0) > 0;
-    const isDelivered = !isFailed && (rawStatus === 'DELIVERED' || Boolean(c.delivered_at));
+    const isOpened = !isQueued && !isRetrieved && (rawStatus === 'OPENED' || Boolean(c.opened_at) || Number(c.open_count || 0) > 0);
+    const isDelivered = !isQueued && !isRetrieved && !isFailed && (rawStatus === 'DELIVERED' || Boolean(c.delivered_at));
     const openCount = Number(c.open_count || 0);
     const shortTime = ts => ts ? String(ts).slice(11, 16) : '';
     let statusBadgeHtml = '';
-    if (isFailed) {
+    if (isQueued) {
+      const secs = qMatch ? Math.max(0, Math.ceil(qMatch.send_after - Date.now() / 1000)) : '';
+      statusBadgeHtml = `<span class="email-status-pill email-status-queued">⏳ Queued${secs !== '' ? ` (${secs}s)` : ''}</span>`;
+    } else if (isRetrieved) {
+      statusBadgeHtml = `<span class="email-status-pill email-status-retrieved">↩️ Retrieved (Not Sent)</span>`;
+    } else if (isFailed) {
       statusBadgeHtml = `<span class="email-status-pill email-status-failed">❌ ${rawStatus === 'BOUNCED' ? 'Bounced' : 'Failed'}</span>`;
     } else if (isOpened) {
       const openMeta = [shortTime(c.opened_at), openCount > 1 ? `${openCount}×` : ''].filter(Boolean).join(' · ');
@@ -3120,9 +3145,24 @@ function renderOutboxTable() {
       : isArrival
         ? '<span style="background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#34d399;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">ARRIVAL</span>'
         : '<span style="background:rgba(56,189,248,0.14);border:1px solid rgba(56,189,248,0.4);color:#38bdf8;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">CONFIRMATION</span>';
-    const actionHtml = isInvoice && c.invoice_id
-      ? `<a class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; text-decoration:none;" href="/invoices.html?edit=${encodeURIComponent(c.invoice_id)}">Open Invoice</a>`
-      : `<button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="resendConf('${c.id}')">Resend</button>`;
+    let actionHtml = '';
+    if (isQueued) {
+      const targetId = qMatch ? qMatch.id : c.id;
+      actionHtml = `<div style="display:flex;gap:5px;flex-wrap:wrap;">
+        <button class="btn btn-gold" style="font-size: 11px; padding: 4px 9px; background:#dc2626; border-color:#ef4444; color:#fff;" onclick="retrieveQueuedEmail('${escapeHtml(targetId)}')">↩️ Retrieve Email</button>
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="sendQueuedEmailNow('${escapeHtml(targetId)}')">Send Now</button>
+      </div>`;
+    } else if (isInvoice && c.invoice_id) {
+      actionHtml = `<div style="display:flex;gap:5px;flex-wrap:wrap;">
+        <a class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px; text-decoration:none;" href="/invoices.html?edit=${encodeURIComponent(c.invoice_id)}">Open Invoice</a>
+        ${!isRetrieved ? `<button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="sendDisregardNotice('${escapeHtml(c.recipient)}', '${escapeHtml(c.reference || '')}', '${escapeHtml(c.subject || '')}', '${escapeHtml(c.booking_id || '')}')">Disregard Notice</button>` : ''}
+      </div>`;
+    } else {
+      actionHtml = `<div style="display:flex;gap:5px;flex-wrap:wrap;">
+        <button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="resendConf('${c.id}')">Resend</button>
+        ${!isRetrieved && !isFailed ? `<button class="btn btn-secondary" style="font-size: 11px; padding: 4px 8px;" onclick="sendDisregardNotice('${escapeHtml(c.recipient)}', '${escapeHtml(c.reference || '')}', '${escapeHtml(c.subject || '')}', '${escapeHtml(c.booking_id || '')}')">Disregard Notice</button>` : ''}
+      </div>`;
+    }
     return `
     <tr>
       <td>${statusBadgeHtml}</td>
@@ -3136,16 +3176,100 @@ function renderOutboxTable() {
   `}).join('');
 }
 
+let emailUndoTickTimer = null;
+function renderEmailUndoBar() {
+  const bar = document.getElementById('email-undo-bar');
+  if (!bar) return;
+  const nowSec = Date.now() / 1000;
+  const active = (App.queuedEmails || []).filter(q => (q.send_after - nowSec) > -1);
+  if (!active.length) {
+    bar.hidden = true;
+    bar.innerHTML = '';
+    if (emailUndoTickTimer) { clearInterval(emailUndoTickTimer); emailUndoTickTimer = null; }
+    return;
+  }
+  bar.hidden = false;
+  bar.innerHTML = active.map(q => {
+    const rem = Math.max(0, Math.ceil(q.send_after - nowSec));
+    const kind = q.category === 'INVOICE' ? 'Invoice' : 'Email';
+    return `<div class="email-undo-row">
+      <div>⏳ <strong>Sending ${escapeHtml(kind)} ${escapeHtml(q.reference || '')}</strong> to <strong>${escapeHtml(q.recipient)}</strong> in <strong style="color:#fde68a;">${rem}s</strong>…</div>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn btn-gold" style="padding:6px 12px;font-size:12px;background:#dc2626;border-color:#ef4444;color:#fff;" onclick="retrieveQueuedEmail('${escapeHtml(q.id)}')">↩️ Retrieve Email</button>
+        <button type="button" class="btn btn-secondary" style="padding:6px 10px;font-size:12px;" onclick="sendQueuedEmailNow('${escapeHtml(q.id)}')">Send Now</button>
+      </div>
+    </div>`;
+  }).join('');
+  if (!emailUndoTickTimer) {
+    emailUndoTickTimer = setInterval(() => {
+      renderEmailUndoBar();
+      if (document.getElementById('pane-outbox')?.classList.contains('active')) renderOutboxTable();
+    }, 1000);
+  }
+}
+
+async function retrieveQueuedEmail(id) {
+  try {
+    const res = await fetch('/api/emails/retrieve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.error || 'Could not retrieve email.');
+    } else {
+      playStatusBlipSound();
+      showToast(`↩️ ${data.message || 'Email retrieved before sending!'}`);
+    }
+    loadData();
+  } catch (err) {
+    alert('Failed to retrieve email.');
+  }
+}
+
+async function sendQueuedEmailNow(id) {
+  try {
+    const res = await fetch('/api/emails/send-now', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id })
+    });
+    if (res.ok) {
+      showToast('📤 Sending email now…');
+      loadData();
+    }
+  } catch (err) {}
+}
+
+async function sendDisregardNotice(recipient, reference, subject, bookingId) {
+  if (!confirm(`Send a polite "Please disregard previous email" notice to ${recipient} for ${reference || 'this email'}?`)) return;
+  try {
+    const res = await fetch('/api/emails/disregard', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipient, reference, subject, booking_id: bookingId || null })
+    });
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error || 'Could not send disregard notice.');
+    playStatusBlipSound();
+    showToast(`✅ ${data.message || 'Disregard notice sent.'}`);
+    loadData();
+  } catch (err) {
+    alert(err.message || 'Failed to send disregard notice.');
+  }
+}
+
 async function resendConf(confId) {
   try {
     const res = await fetch('/api/confirmations/resend', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirmation_id: confId })
+      body: JSON.stringify({ confirmation_id: confId, queue_for_undo: true })
     });
     const data = await res.json();
     if (data.success) {
-      showToast('Confirmation email resent!');
+      showToast(data.queued ? `⏳ Email queued (${data.delay_seconds || 60}s) — click "Retrieve Email" to cancel before sending.` : 'Confirmation email resent!');
       loadData();
     } else {
       alert(data.error || 'Could not resend confirmation email.');
