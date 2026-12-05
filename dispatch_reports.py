@@ -1,5 +1,6 @@
 """Admin financial reports, VAT/Non-VAT logs, PDF export, and Job GPS/Audit details."""
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from io import BytesIO
 from html import escape
@@ -345,10 +346,25 @@ def search_jobs_report(conn, query=""):
 
 _ROUTE_CACHE = {}
 _REV_GEO_CACHE = {}
+_GEO_CACHE = {}
 _GPS_IN_TEXT_RE = re.compile(
     r"(?:First GPS fix after departure|GPS)\s*:\s*(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)",
     re.IGNORECASE,
 )
+
+
+def _geocode_address_cached(address, server_key=""):
+    text = str(address or "").strip()
+    if not text or text.lower() == "as directed":
+        return None
+    cache_key = (text.lower(), bool(server_key))
+    if cache_key in _GEO_CACHE:
+        return _GEO_CACHE[cache_key]
+    pt = extra_stops_pricing._approx_coords(text, server_key)
+    if len(_GEO_CACHE) > 400:
+        _GEO_CACHE.clear()
+    _GEO_CACHE[cache_key] = pt
+    return pt
 
 
 def _ssl_ctx():
@@ -654,6 +670,30 @@ def job_audit_detail(conn, booking_id, maps_key=""):
         return None
     booking = dict(row)
     bid = booking["id"]
+    server_key = os.environ.get("GOOGLE_MAPS_SERVER_KEY", "").strip()
+
+    # Verify stored booking pickup/dropoff coordinates against actual addresses.
+    # Older manual dispatch bookings used random fallback coordinates (Central London / Heathrow);
+    # replace clearly mismatched (>0.5 mi off) or missing coordinates with verified geocoded pins.
+    coords_fixed = False
+    geo_pickup = _geocode_address_cached(booking.get("pickup_address"), server_key=server_key)
+    if geo_pickup:
+        p_lat, p_lng = booking.get("pickup_lat"), booking.get("pickup_lng")
+        p_err = extra_stops_pricing.haversine_miles(p_lat, p_lng, geo_pickup[0], geo_pickup[1]) if (p_lat is not None and p_lng is not None) else None
+        if p_err is None or p_err > 0.5:
+            booking["pickup_lat"], booking["pickup_lng"] = geo_pickup[0], geo_pickup[1]
+            coords_fixed = True
+
+    geo_dropoff = _geocode_address_cached(booking.get("dropoff_address"), server_key=server_key)
+    if geo_dropoff:
+        d_lat, d_lng = booking.get("dropoff_lat"), booking.get("dropoff_lng")
+        d_err = extra_stops_pricing.haversine_miles(d_lat, d_lng, geo_dropoff[0], geo_dropoff[1]) if (d_lat is not None and d_lng is not None) else None
+        if d_err is None or d_err > 0.5:
+            booking["dropoff_lat"], booking["dropoff_lng"] = geo_dropoff[0], geo_dropoff[1]
+            coords_fixed = True
+    elif str(booking.get("dropoff_address") or "").strip().lower() == "as directed":
+        booking["dropoff_lat"], booking["dropoff_lng"] = None, None
+
     actions = [dict(r) for r in conn.execute(
         "SELECT * FROM action_logs WHERE booking_id = ? ORDER BY id ASC", (bid,)
     ).fetchall()]
@@ -665,12 +705,19 @@ def job_audit_detail(conn, booking_id, maps_key=""):
                 try:
                     a["lat"] = float(m.group(1))
                     a["lng"] = float(m.group(2))
-                    if booking.get("pickup_lat") and booking.get("pickup_lng"):
-                        a["pickup_dist_mi"] = round(extra_stops_pricing.haversine_miles(a["lat"], a["lng"], booking["pickup_lat"], booking["pickup_lng"]) or 0, 2)
-                    if booking.get("dropoff_lat") and booking.get("dropoff_lng"):
-                        a["dropoff_dist_mi"] = round(extra_stops_pricing.haversine_miles(a["lat"], a["lng"], booking["dropoff_lat"], booking["dropoff_lng"]) or 0, 2)
                 except ValueError:
                     pass
+        if a.get("lat") is not None and a.get("lng") is not None:
+            if coords_fixed or a.get("pickup_dist_mi") is None:
+                if booking.get("pickup_lat") is not None and booking.get("pickup_lng") is not None:
+                    a["pickup_dist_mi"] = round(extra_stops_pricing.haversine_miles(a["lat"], a["lng"], booking["pickup_lat"], booking["pickup_lng"]) or 0, 2)
+                else:
+                    a["pickup_dist_mi"] = None
+            if coords_fixed or a.get("dropoff_dist_mi") is None:
+                if booking.get("dropoff_lat") is not None and booking.get("dropoff_lng") is not None:
+                    a["dropoff_dist_mi"] = round(extra_stops_pricing.haversine_miles(a["lat"], a["lng"], booking["dropoff_lat"], booking["dropoff_lng"]) or 0, 2)
+                else:
+                    a["dropoff_dist_mi"] = None
     driver_msgs = [dict(r) for r in conn.execute(
         "SELECT * FROM driver_messages WHERE booking_id = ? ORDER BY id ASC", (bid,)
     ).fetchall()]
@@ -690,8 +737,16 @@ def job_audit_detail(conn, booking_id, maps_key=""):
     except Exception:
         gps_track = []
     stops = journey_stops.load(booking.get("stops"))
-    server_key = os.environ.get("GOOGLE_MAPS_SERVER_KEY", "").strip()
     route_tracking = _build_route_tracking(booking, actions, gps_track, stops, server_key=server_key)
+    # If geocoding was unavailable (e.g. offline) and stored coords were missing, align A/B with actual leg pins
+    if booking.get("pickup_lat") is None or booking.get("pickup_lng") is None:
+        a_pt = (route_tracking.get("journey_leg") or {}).get("start_point") or (route_tracking.get("approach_leg") or {}).get("end_point")
+        if a_pt:
+            booking["pickup_lat"], booking["pickup_lng"] = a_pt["lat"], a_pt["lng"]
+    if (booking.get("dropoff_lat") is None or booking.get("dropoff_lng") is None) and str(booking.get("dropoff_address") or "").strip().lower() != "as directed":
+        b_pt = (route_tracking.get("journey_leg") or {}).get("end_point")
+        if b_pt:
+            booking["dropoff_lat"], booking["dropoff_lng"] = b_pt["lat"], b_pt["lng"]
     return {
         "booking": booking,
         "stops": stops,
@@ -721,7 +776,7 @@ def _fetch_static_map_png(detail):
         or str(detail.get("maps_key") or "").strip()
     )
     if not maps_key:
-        return None
+        return _render_tile_map_png(detail)
     b = detail["booking"]
     rt = detail.get("route_tracking") or {}
     approach = rt.get("approach_leg")
@@ -772,8 +827,187 @@ def _fetch_static_map_png(detail):
             if resp.status == 200 and "image" in ctype and len(raw) > 1000:
                 return raw
     except Exception:
+        pass
+    return _render_tile_map_png(detail)
+
+
+def _render_tile_map_png(detail, width=1280, height=680):
+    """Render a real street map PNG using CartoDB Voyager / OpenStreetMap tiles + Pillow with route polylines and S/A/B pins."""
+    try:
+        from PIL import Image as PILImage, ImageDraw, ImageFont
+    except Exception:
         return None
-    return None
+
+    b = detail["booking"]
+    rt = detail.get("route_tracking") or {}
+    approach = rt.get("approach_leg")
+    journey = rt.get("journey_leg")
+
+    pts = []
+    if approach and approach.get("start_point"):
+        pts.append((float(approach["start_point"]["lat"]), float(approach["start_point"]["lng"])))
+    if b.get("pickup_lat") is not None and b.get("pickup_lng") is not None:
+        pts.append((float(b["pickup_lat"]), float(b["pickup_lng"])))
+    if b.get("dropoff_lat") is not None and b.get("dropoff_lng") is not None:
+        pts.append((float(b["dropoff_lat"]), float(b["dropoff_lng"])))
+    for leg in (approach, journey):
+        if leg:
+            for p in leg.get("path") or []:
+                pts.append((float(p["lat"]), float(p["lng"])))
+    if not pts:
+        pts = [(51.5074, -0.1278)]
+
+    min_lat = min(p[0] for p in pts)
+    max_lat = max(p[0] for p in pts)
+    min_lng = min(p[1] for p in pts)
+    max_lng = max(p[1] for p in pts)
+
+    tile_px = 512
+
+    def world_xy(lat, lng, z):
+        n = float(1 << z)
+        x = ((lng + 180.0) / 360.0) * n * tile_px
+        lat_c = max(-85.0511, min(85.0511, lat))
+        rad = math.radians(lat_c)
+        y = (1.0 - math.log(math.tan(rad) + 1.0 / math.cos(rad)) / math.pi) / 2.0 * n * tile_px
+        return x, y
+
+    zoom = 14
+    for z in range(15, 7, -1):
+        x_min, y_max = world_xy(min_lat, min_lng, z)
+        x_max, y_min = world_xy(max_lat, max_lng, z)
+        if (x_max - x_min) <= width * 0.76 and (y_max - y_min) <= height * 0.72:
+            zoom = z
+            break
+    else:
+        zoom = 8
+
+    x_min, y_max = world_xy(min_lat, min_lng, zoom)
+    x_max, y_min = world_xy(max_lat, max_lng, zoom)
+    cx = (x_min + x_max) / 2.0
+    cy = (y_min + y_max) / 2.0
+    x0 = cx - width / 2.0
+    y0 = cy - height / 2.0
+
+    n_tiles = 1 << zoom
+    tx_start = int(math.floor(x0 / tile_px))
+    tx_end = int(math.floor((x0 + width - 1) / tile_px))
+    ty_start = max(0, int(math.floor(y0 / tile_px)))
+    ty_end = min(n_tiles - 1, int(math.floor((y0 + height - 1) / tile_px)))
+    coords = [(tx, ty) for tx in range(tx_start, tx_end + 1) for ty in range(ty_start, ty_end + 1)]
+    if len(coords) > 20:
+        return None
+
+    ctx = _ssl_ctx()
+
+    def fetch_tile(tx_ty):
+        tx, ty = tx_ty
+        wx = tx % n_tiles
+        sub = "abcd"[(tx + ty) % 4]
+        urls = (
+            f"https://{sub}.basemaps.cartocdn.com/rastertiles/voyager/{zoom}/{wx}/{ty}@2x.png",
+            f"https://tile.openstreetmap.org/{zoom}/{wx}/{ty}.png",
+        )
+        for u in urls:
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "GAChauffeurs-Dispatch/1.0 (https://dispatch.gachauffeurs.co.uk)"})
+                with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                    raw = resp.read()
+                if resp.status == 200 and len(raw) > 200:
+                    im = PILImage.open(BytesIO(raw)).convert("RGB")
+                    if im.size != (tile_px, tile_px):
+                        im = im.resize((tile_px, tile_px), PILImage.Resampling.BILINEAR)
+                    return tx, ty, im
+            except Exception:
+                continue
+        return tx, ty, None
+
+    canvas = PILImage.new("RGB", (width, height), (236, 240, 238))
+    loaded = 0
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(coords)))) as pool:
+        for tx, ty, im in pool.map(fetch_tile, coords):
+            if im is not None:
+                canvas.paste(im, (int(round(tx * tile_px - x0)), int(round(ty * tile_px - y0))))
+                loaded += 1
+    if loaded == 0:
+        return None
+
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    def to_px(lat, lng):
+        wx, wy = world_xy(float(lat), float(lng), zoom)
+        return (wx - x0, wy - y0)
+
+    def draw_route_line(path_pts, stroke_rgb, line_w=8):
+        if not path_pts or len(path_pts) < 2:
+            return
+        xy = [to_px(p["lat"], p["lng"]) for p in path_pts]
+        # White halo casing for clean contrast on street labels
+        draw.line(xy, fill=(255, 255, 255, 230), width=line_w + 5, joint="curve")
+        draw.line(xy, fill=stroke_rgb + (245,), width=line_w, joint="curve")
+        r = (line_w + 1) / 2.0
+        for px, py in (xy[0], xy[-1]):
+            draw.ellipse((px - r, py - r, px + r, py + r), fill=stroke_rgb + (245,))
+
+    if approach and len(approach.get("path") or []) >= 2:
+        draw_route_line(approach["path"], (217, 119, 6), line_w=7)
+    if journey and len(journey.get("path") or []) >= 2:
+        draw_route_line(journey["path"], (37, 99, 235), line_w=8)
+
+    font = None
+    for font_path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ):
+        if os.path.exists(font_path):
+            try:
+                font = ImageFont.truetype(font_path, 22)
+                break
+            except Exception:
+                pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=22)
+        except TypeError:
+            font = ImageFont.load_default()
+
+    small_font = None
+    try:
+        small_font = ImageFont.load_default(size=14)
+    except TypeError:
+        small_font = ImageFont.load_default()
+
+    def draw_pin(lat, lng, label, fill_rgb, radius=20):
+        px, py = to_px(lat, lng)
+        # Subtle drop shadow
+        draw.ellipse((px - radius - 2, py - radius + 1, px + radius + 2, py + radius + 5), fill=(15, 23, 42, 70))
+        # White outer border + colored circle
+        draw.ellipse((px - radius - 3, py - radius - 3, px + radius + 3, py + radius + 3), fill=(255, 255, 255, 255))
+        draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=fill_rgb + (255,))
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        draw.text((px - tw / 2.0 - bbox[0], py - th / 2.0 - bbox[1]), label, fill=(255, 255, 255, 255), font=font)
+
+    if approach and approach.get("start_point"):
+        sp = approach["start_point"]
+        draw_pin(sp["lat"], sp["lng"], "S", (217, 119, 6), radius=19)
+    if b.get("pickup_lat") is not None and b.get("pickup_lng") is not None:
+        draw_pin(b["pickup_lat"], b["pickup_lng"], "A", (21, 128, 61), radius=21)
+    if b.get("dropoff_lat") is not None and b.get("dropoff_lng") is not None:
+        draw_pin(b["dropoff_lat"], b["dropoff_lng"], "B", (29, 78, 216), radius=21)
+
+    # Attribution pill
+    attr = "Map data © OpenStreetMap contributors · CARTO"
+    ab = draw.textbbox((0, 0), attr, font=small_font)
+    aw, ah = ab[2] - ab[0], ab[3] - ab[1]
+    draw.rectangle((width - aw - 18, height - ah - 14, width - 4, height - 4), fill=(255, 255, 255, 205))
+    draw.text((width - aw - 11, height - ah - 10), attr, fill=(51, 65, 85, 235), font=small_font)
+
+    out = BytesIO()
+    canvas.save(out, format="PNG", optimize=True)
+    return out.getvalue()
 
 
 def _build_vector_route_drawing(detail, width=523, height=230):
