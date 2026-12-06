@@ -803,7 +803,8 @@
       audioCtx: null,
       pendingAlerts: [],
       alertTimer: null,
-      shownAmendPopupKeys: new Set()
+      shownAmendPopupKeys: new Set(),
+      notifiedNativeKeys: new Set()
     };
 
     function getDriverAudioCtx() {
@@ -949,6 +950,39 @@
 
     const tripLocationStatuses = ['EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'];
     const locationPreference = () => 'ga_share_location:' + DriverApp.chauffeur?.id;
+    const hasNativeIosTracker = () => Boolean(window.webkit?.messageHandlers?.gaNativeLocation);
+
+    function syncNativeIosTracker(activeTrip, explicitOff = false) {
+      const handler = window.webkit?.messageHandlers?.gaNativeLocation;
+      if (!handler) return false;
+      try {
+        handler.postMessage({
+          action: explicitOff ? 'stop' : (activeTrip ? 'start' : 'idle'),
+          token: DriverApp.token || '',
+          chauffeur_id: DriverApp.chauffeur?.id || '',
+          active_trip: Boolean(activeTrip)
+        });
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    window.onNativeLocationStatus = function(info) {
+      if (!info || typeof info !== 'object') return;
+      const button = document.getElementById('driver-location-toggle');
+      const status = document.getElementById('driver-location-status');
+      if (!button || !status) return;
+      if (info.active) {
+        button.textContent = '🟢 Background GPS Active (Turn Off)';
+        button.setAttribute('aria-pressed', 'true');
+        status.textContent = info.message || 'Native iOS background GPS active — continues with screen locked or in Waze/Maps.';
+      } else {
+        button.textContent = info.armed ? '📍 Background GPS Armed' : '📍 Share live location';
+        button.setAttribute('aria-pressed', String(Boolean(info.armed)));
+        status.textContent = info.message || 'Background GPS starts automatically when you swipe En route.';
+      }
+    };
 
     async function acquireDriverWakeLock() {
       try {
@@ -994,6 +1028,9 @@
       const preference = locationPreference();
       const wasSharing = localStorage.getItem(preference) === 'yes';
       if (!preservePreference) localStorage.setItem(preference, 'no');
+      if (hasNativeIosTracker()) {
+        syncNativeIosTracker(false, !preservePreference);
+      }
       const button = document.getElementById('driver-location-toggle');
       button.textContent = preservePreference ? '📍 Trip tracking armed' : '📍 Share live location';
       button.setAttribute('aria-pressed', String(preservePreference));
@@ -1006,8 +1043,28 @@
 
     function updateTripLocation() {
       const pref = localStorage.getItem(locationPreference());
+      const hasActive = DriverApp.jobs.some(job => tripLocationStatuses.includes(job.status));
+      if (hasNativeIosTracker()) {
+        if (pref === 'no') {
+          syncNativeIosTracker(false, true);
+          return;
+        }
+        syncNativeIosTracker(hasActive, false);
+        const button = document.getElementById('driver-location-toggle');
+        const status = document.getElementById('driver-location-status');
+        if (hasActive) {
+          button.textContent = '🟢 Background GPS Active (Turn Off)';
+          button.setAttribute('aria-pressed', 'true');
+          status.textContent = 'Native iOS background GPS active — continues with screen locked or in Waze/Maps.';
+        } else {
+          button.textContent = '📍 Background GPS Armed';
+          button.setAttribute('aria-pressed', 'true');
+          status.textContent = 'Background GPS starts automatically when you swipe En route (works with screen locked).';
+        }
+        return;
+      }
       if (pref === 'no') return;
-      if (DriverApp.jobs.some(job => tripLocationStatuses.includes(job.status))) {
+      if (hasActive) {
         startDriverLocation();
       } else if (driverLocationSession) {
         stopDriverLocation('Live GPS automatically starts when you swipe En route.', true);
@@ -1020,6 +1077,18 @@
     }
 
     function toggleDriverLocation() {
+      if (hasNativeIosTracker()) {
+        const pref = localStorage.getItem(locationPreference());
+        if (pref !== 'no') {
+          localStorage.setItem(locationPreference(), 'no');
+          syncNativeIosTracker(false, true);
+          stopDriverLocation('Background GPS paused.');
+        } else {
+          localStorage.setItem(locationPreference(), 'yes');
+          updateTripLocation();
+        }
+        return;
+      }
       if (driverLocationSession || localStorage.getItem(locationPreference()) === 'yes') {
         return stopDriverLocation('Live location is paused.');
       }
@@ -1167,7 +1236,25 @@
       } catch (err) {}
     }
 
+    window.onNativeNotifyStatus = function(info) {
+      if (!info || typeof info !== 'object') return;
+      const button = document.getElementById('chauffeur-phone-push');
+      if (button) {
+        button.dataset.pushEnabled = String(Boolean(info.enabled));
+        button.hidden = Boolean(info.enabled);
+      }
+      if (info.message) showDriverToast(info.message);
+    };
+
     async function enableChauffeurPush(button, restore = false) {
+      const nativeNotify = window.webkit?.messageHandlers?.gaNativeNotify;
+      if (nativeNotify) {
+        if (!restore && button.dataset.pushEnabled === 'true') return;
+        try {
+          nativeNotify.postMessage({ action: restore ? 'status' : 'enable' });
+        } catch (_) {}
+        return;
+      }
       const token = DriverApp.token;
       const send = (action, subscription) => fetch('/api/driver/push', {
         method:'POST', headers:{'Content-Type':'application/json'},
@@ -1365,6 +1452,23 @@
         if (popupCandidate) {
           DriverApp.shownAmendPopupKeys.add(popupCandidate.key);
           showDriverAmendPopup(popupCandidate);
+        }
+
+        const nativeNotify = window.webkit?.messageHandlers?.gaNativeNotify;
+        if (nativeNotify) {
+          for (const alert of alerts) {
+            if (DriverApp.notifiedNativeKeys.has(alert.key)) continue;
+            DriverApp.notifiedNativeKeys.add(alert.key);
+            const isMsg = alert.key.startsWith('message:');
+            const paxName = alert.customer_name || DriverApp.jobs.find(j => j.id === alert.booking_id)?.customer_name || '';
+            const title = isMsg
+              ? 'New Message from Dispatch'
+              : [alert.confirmation_code, paxName].filter(Boolean).join(' · ') || 'GA Chauffeur Booking Update';
+            const body = isMsg ? 'Open GA Chauffeur to read the message from Dispatch Control.' : formatDriverAlertChange(alert);
+            try {
+              nativeNotify.postMessage({ action: 'notify', id: alert.key, title, body });
+            } catch (_) {}
+          }
         }
       }
       const unreadMsgCount = alerts.filter(alert => alert.key.startsWith('message:')).length;
@@ -1738,9 +1842,15 @@
           if (['EN_ROUTE_PICKUP', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'].includes(action)) {
             if (localStorage.getItem(locationPreference()) !== 'no') {
               localStorage.setItem(locationPreference(), 'yes');
-              startDriverLocation();
-              driverLocationSession?.sample?.(true);
+              if (hasNativeIosTracker()) {
+                syncNativeIosTracker(true, false);
+              } else {
+                startDriverLocation();
+                driverLocationSession?.sample?.(true);
+              }
             }
+          } else if (action === 'COMPLETED' && hasNativeIosTracker()) {
+            syncNativeIosTracker(false, false);
           }
           showDriverToast(data.confirmation_sent === false
             ? 'Booking accepted. Customer email could not be sent. Notify Dispatch.'

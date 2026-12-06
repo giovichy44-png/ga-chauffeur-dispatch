@@ -1,0 +1,252 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		GA0000010000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = GA0000020000000000000001 /* AppDelegate.swift */; };
+		GA0000010000000000000002 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = GA0000020000000000000002 /* SceneDelegate.swift */; };
+		GA0000010000000000000003 /* LocationTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = GA0000020000000000000003 /* LocationTracker.swift */; };
+		GA0000010000000000000004 /* DriverWebViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = GA0000020000000000000004 /* DriverWebViewController.swift */; };
+		GA0000010000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = GA0000020000000000000005 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		GA0000020000000000000000 /* GA Chauffeur.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "GA Chauffeur.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		GA0000020000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		GA0000020000000000000002 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
+		GA0000020000000000000003 /* LocationTracker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocationTracker.swift; sourceTree = "<group>"; };
+		GA0000020000000000000004 /* DriverWebViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverWebViewController.swift; sourceTree = "<group>"; };
+		GA0000020000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		GA0000020000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		GA0000030000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		GA0000040000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				GA0000040000000000000002 /* GA Chauffeur */,
+				GA0000040000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		GA0000040000000000000002 /* GA Chauffeur */ = {
+			isa = PBXGroup;
+			children = (
+				GA0000020000000000000001 /* AppDelegate.swift */,
+				GA0000020000000000000002 /* SceneDelegate.swift */,
+				GA0000020000000000000003 /* LocationTracker.swift */,
+				GA0000020000000000000004 /* DriverWebViewController.swift */,
+				GA0000020000000000000005 /* Assets.xcassets */,
+				GA0000020000000000000007 /* Info.plist */,
+			);
+			path = "GA Chauffeur";
+			sourceTree = "<group>";
+		};
+		GA0000040000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				GA0000020000000000000000 /* GA Chauffeur.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		GA0000050000000000000001 /* GA Chauffeur */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = GA0000090000000000000002 /* Build configuration list for PBXNativeTarget "GA Chauffeur" */;
+			buildPhases = (
+				GA0000060000000000000001 /* Sources */,
+				GA0000030000000000000001 /* Frameworks */,
+				GA0000070000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "GA Chauffeur";
+			productName = "GA Chauffeur";
+			productReference = GA0000020000000000000000 /* GA Chauffeur.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		GA0000080000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1640;
+				LastUpgradeCheck = 1640;
+				TargetAttributes = {
+					GA0000050000000000000001 = {
+						CreatedOnToolsVersion = 16.4;
+					};
+				};
+			};
+			buildConfigurationList = GA0000090000000000000001 /* Build configuration list for PBXProject "GA Chauffeur" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = GA0000040000000000000001;
+			productRefGroup = GA0000040000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				GA0000050000000000000001 /* GA Chauffeur */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		GA0000070000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				GA0000010000000000000005 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		GA0000060000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				GA0000010000000000000001 /* AppDelegate.swift in Sources */,
+				GA0000010000000000000002 /* SceneDelegate.swift in Sources */,
+				GA0000010000000000000003 /* LocationTracker.swift in Sources */,
+				GA0000010000000000000004 /* DriverWebViewController.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		GA00000A0000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		GA00000A0000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		GA00000A0000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 97FX2U89JG;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "GA Chauffeur/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = uk.co.gachauffeurs.driver;
+				PRODUCT_NAME = "GA Chauffeur";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1";
+			};
+			name = Debug;
+		};
+		GA00000A0000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = 97FX2U89JG;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "GA Chauffeur/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = uk.co.gachauffeurs.driver;
+				PRODUCT_NAME = "GA Chauffeur";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		GA0000090000000000000001 /* Build configuration list for PBXProject "GA Chauffeur" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				GA00000A0000000000000001 /* Debug */,
+				GA00000A0000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		GA0000090000000000000002 /* Build configuration list for PBXNativeTarget "GA Chauffeur" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				GA00000A0000000000000003 /* Debug */,
+				GA00000A0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = GA0000080000000000000001 /* Project object */;
+}
