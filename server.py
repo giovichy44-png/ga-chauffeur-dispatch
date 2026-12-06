@@ -5072,54 +5072,177 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 if not row or row["archived_at"]:
                     self.send_json({"error": "Invoice not available for payment."}, 404)
                     return
+                pi_confirm = ((query.get("pi_confirm") or query.get("payment_intent") or [""])[0]).strip()
+                if pi_confirm and pi_confirm.startswith("pi_"):
+                    pi = stripe_api_request(f"payment_intents/{urllib.parse.quote(pi_confirm, safe='')}", method="GET")
+                    if (pi.get("id") == pi_confirm and pi.get("status") == "succeeded"
+                            and pi.get("currency") == "gbp"
+                            and str((pi.get("metadata") or {}).get("invoice_id") or "") == str(invoice_id)):
+                        paid_amt = int(pi.get("amount_received") or pi.get("amount") or 0)
+                        if paid_amt > 0:
+                            try:
+                                dispatch_invoices.record_payment(
+                                    conn, invoice_id, "payment", paid_amt,
+                                    "Stripe card payment", "stripe_pi:" + pi_confirm,
+                                )
+                            except ValueError:
+                                pass
                 existing = settle_invoice_checkout(conn, invoice_id)
+                row = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
                 invoice = dispatch_invoices.annotate(conn, row)
-                self.maybe_begin_invoice_checkout(conn, invoice, existing, query)
+                settings = dispatch_invoices.preferences(conn)
+                self.maybe_begin_invoice_checkout(conn, invoice, existing, query, settings=settings)
         except ValueError as error:
             self.send_json({"error": str(error)}, 409)
 
-    def maybe_begin_invoice_checkout(self, conn, invoice, existing, query):
-        due = invoice["balance_pence"]
-        target = invoice_card_url(invoice)
-        if due and target and query.get("start") == ["1"]:
-            session = existing
-            if not session:
-                invoice_id = invoice["id"]
-                code = dispatch_invoices.number(invoice_id)
-                session = stripe_api_request("checkout/sessions", method="POST", data={
-                    "mode":"payment", "payment_method_types[0]":"card",
-                    "success_url":target + "&complete=1", "cancel_url":target,
-                    "customer_email":invoice["client_email"], "metadata[invoice_id]":str(invoice_id),
-                    "line_items[0][quantity]":"1", "line_items[0][price_data][currency]":"gbp",
-                    "line_items[0][price_data][unit_amount]":str(due),
-                    "line_items[0][price_data][product_data][name]":f"GA Chauffeurs invoice {code}",
-                })
-                if not session.get("id") or not session.get("url"):
-                    raise ValueError("Card payment is temporarily unavailable. Bank transfer details are on the invoice.")
-                conn.execute("UPDATE invoices SET checkout_session=?,checkout_pence=? WHERE id=?", (session["id"], due, invoice_id))
-                conn.commit()
-            url = session.get("url", "")
-            if urlparse(url).hostname != "checkout.stripe.com":
-                raise ValueError("Stripe did not return a valid checkout link.")
-            self.send_response(303)
-            self.send_header("Location", url)
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            return
-        code = dispatch_invoices.number(invoice["id"])
-        message = f"Balance due {dispatch_invoices.pounds(due)}" if due else "This invoice is paid."
-        button = f'<p><a href="{html.escape(target + "&start=1", quote=True)}">Continue to Stripe</a></p>' if target else ""
-        body = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-<meta name="referrer" content="no-referrer"><title>GA Chauffeurs · {code}</title>
-<main style="font:18px system-ui;max-width:540px;margin:40px auto;padding:20px;color:#17211c">
-<img width="185" style="background:#17211c;padding:10px" src="/assets/ga-logo.png" alt="GA Chauffeur Services">
-<h1>Invoice {code}</h1><p>{message}</p>{button}</main>""".encode("utf-8")
-        self.send_response(200)
+    def _send_invoice_html_page(self, code, inner_html, status=200):
+        body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>GA Chauffeurs · Invoice {html.escape(code)}</title>
+<style>
+body{{margin:0;background:#121715;color:#edf0ea;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px 14px}}
+.wrap{{max-width:520px;margin:16px auto;background:#171f1b;border:1px solid #2c3831;border-top:3px solid #c9b894;border-radius:12px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.45)}}
+.logo{{background:#121715;padding:10px 14px;border-radius:8px;display:inline-block;margin-bottom:14px}}
+h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
+.amt{{font:700 28px/1.2 Georgia,serif;color:#c9b894;margin:8px 0 16px}}
+.btn{{display:inline-block;width:100%;box-sizing:border-box;text-align:center;background:#c9b894;color:#121715;text-decoration:none;border:0;border-radius:8px;padding:14px 18px;font-size:15px;font-weight:800;cursor:pointer}}
+.btn:disabled{{opacity:.6;cursor:wait}}
+.bank{{margin-top:18px;padding:14px;background:#0d1210;border:1px solid #2c3831;border-radius:8px;font-size:13.5px;line-height:1.55;color:#cbd5e1}}
+.msg{{margin:10px 0;font-size:14px;line-height:1.5;color:#d6ddd7}}
+.err{{color:#fca5a5;font-size:13.5px;margin-top:10px}}
+.ok{{background:rgba(16,185,129,.15);border:1px solid #10b981;color:#6ee7b7;padding:12px 14px;border-radius:8px;font-weight:700;margin:12px 0}}
+</style></head><body><main class="wrap"><div class="logo"><img width="175" src="/assets/ga-logo.png" alt="GA Chauffeur Services"></div>{inner_html}</main></body></html>""".encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def maybe_begin_invoice_checkout(self, conn, invoice, existing, query, settings=None):
+        due = invoice["balance_pence"]
+        target = invoice_card_url(invoice)
+        code = dispatch_invoices.number(invoice["id"])
+        effective = dispatch_invoices.profile_settings(settings or {}, invoice.get("payment_profile") or "primary")
+        bank_list = dispatch_invoices.bank_lines(effective)
+        bank_html = (
+            '<div class="bank"><strong style="color:#c9b894;display:block;margin-bottom:4px;">Bank Transfer Details</strong>'
+            + "<br>".join(html.escape(line) for line in bank_list)
+            + "</div>"
+        ) if bank_list else ""
+
+        if due and target and query.get("start") == ["1"]:
+            session = existing
+            checkout_err = ""
+            if not session:
+                invoice_id = invoice["id"]
+                req_data = {
+                    "mode": "payment",
+                    "payment_method_types[0]": "card",
+                    "success_url": target + "&complete=1",
+                    "cancel_url": target,
+                    "metadata[invoice_id]": str(invoice_id),
+                    "line_items[0][quantity]": "1",
+                    "line_items[0][price_data][currency]": "gbp",
+                    "line_items[0][price_data][unit_amount]": str(due),
+                    "line_items[0][price_data][product_data][name]": f"GA Chauffeurs invoice {code}",
+                }
+                clean_email = str(invoice.get("client_email") or "").strip()
+                if clean_email and dispatch_invoices.EMAIL.fullmatch(clean_email):
+                    req_data["customer_email"] = clean_email
+                session = stripe_api_request("checkout/sessions", method="POST", data=req_data)
+                if session.get("id") and session.get("url"):
+                    conn.execute("UPDATE invoices SET checkout_session=?,checkout_pence=? WHERE id=?", (session["id"], due, invoice_id))
+                    conn.commit()
+                else:
+                    checkout_err = str(session.get("error") or "Stripe checkout unavailable")
+                    print(f"[INVOICE-PAY] checkout/sessions failed for {code}: {checkout_err}")
+                    session = None
+
+            if session and urlparse(session.get("url", "")).hostname == "checkout.stripe.com":
+                self.send_response(303)
+                self.send_header("Location", session["url"])
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+
+            # Fallback: Embedded Stripe PaymentIntent (Card & Apple Pay) using the same Stripe permission as bookings
+            if STRIPE_PUBLISHABLE_KEY:
+                pi_data = {
+                    "amount": str(due),
+                    "currency": "gbp",
+                    "automatic_payment_methods[enabled]": "true",
+                    "description": f"GA Chauffeur Services Invoice {code}",
+                    "metadata[invoice_id]": str(invoice["id"]),
+                    "metadata[invoice_code]": code,
+                }
+                clean_email = str(invoice.get("client_email") or "").strip()
+                if clean_email and dispatch_invoices.EMAIL.fullmatch(clean_email):
+                    pi_data["receipt_email"] = clean_email
+                pi = stripe_api_request("payment_intents", method="POST", data=pi_data)
+                if pi.get("id") and pi.get("client_secret"):
+                    amt_label = dispatch_invoices.pounds(due)
+                    return_url = target + "&pi_confirm=" + urllib.parse.quote(pi["id"], safe="")
+                    inner = f"""
+<h1>Invoice {html.escape(code)}</h1>
+<p class="msg">{html.escape(invoice.get('client_name') or '')}</p>
+<div class="amt">{html.escape(amt_label)}</div>
+<form id="inv-pay-form">
+  <div id="payment-element" style="margin-bottom:16px;background:#fff;padding:12px;border-radius:8px;"></div>
+  <button id="inv-pay-btn" type="submit" class="btn">Pay {html.escape(amt_label)} Securely</button>
+  <div id="inv-pay-err" class="err" role="alert"></div>
+</form>
+{bank_html}
+<script src="https://js.stripe.com/v3/"></script>
+<script>
+(function(){{
+  const stripe = Stripe({json.dumps(STRIPE_PUBLISHABLE_KEY)});
+  const elements = stripe.elements({{ clientSecret: {json.dumps(pi['client_secret'])} }});
+  const pe = elements.create('payment');
+  pe.mount('#payment-element');
+  const form = document.getElementById('inv-pay-form');
+  const btn = document.getElementById('inv-pay-btn');
+  const errEl = document.getElementById('inv-pay-err');
+  form.addEventListener('submit', async function(e){{
+    e.preventDefault();
+    btn.disabled = true;
+    btn.textContent = 'Processing payment…';
+    errEl.textContent = '';
+    const res = await stripe.confirmPayment({{
+      elements,
+      confirmParams: {{ return_url: {json.dumps(return_url)} }},
+      redirect: 'if_required'
+    }});
+    if (res.error) {{
+      errEl.textContent = res.error.message || 'Card payment could not be completed.';
+      btn.disabled = false;
+      btn.textContent = {json.dumps(f'Pay {amt_label} Securely')};
+    }} else if (res.paymentIntent && res.paymentIntent.status === 'succeeded') {{
+      window.location.href = {json.dumps(return_url)};
+    }} else {{
+      window.location.href = {json.dumps(return_url)};
+    }}
+  }});
+}})();
+</script>"""
+                    self._send_invoice_html_page(code, inner, 200)
+                    return
+                print(f"[INVOICE-PAY] payment_intents fallback failed for {code}: {pi.get('error')}")
+
+            fallback_inner = f"""
+<h1>Invoice {html.escape(code)}</h1>
+<div class="amt">{html.escape(dispatch_invoices.pounds(due))}</div>
+<p class="msg">Online card checkout is temporarily unavailable for this invoice. Please settle using the bank transfer details below or contact <a href="mailto:enquiries@gachauffeurs.co.uk" style="color:#c9b894;">enquiries@gachauffeurs.co.uk</a>.</p>
+{bank_html}"""
+            self._send_invoice_html_page(code, fallback_inner, 200)
+            return
+
+        if due:
+            amt_label = dispatch_invoices.pounds(due)
+            btn_html = f'<a class="btn" href="{html.escape(target + "&start=1", quote=True)}">Continue to Stripe Card Payment ({html.escape(amt_label)}) →</a>' if target else ""
+            inner = f'<h1>Invoice {html.escape(code)}</h1><p class="msg">{html.escape(invoice.get("client_name") or "")}</p><div class="amt">Balance due: {html.escape(amt_label)}</div>{btn_html}{bank_html}'
+        else:
+            inner = f'<h1>Invoice {html.escape(code)}</h1><div class="ok">✅ Thank you — this invoice has been paid in full.</div><p class="msg">If you need any assistance, contact <a href="mailto:enquiries@gachauffeurs.co.uk" style="color:#c9b894;">enquiries@gachauffeurs.co.uk</a>.</p>'
+        self._send_invoice_html_page(code, inner, 200)
 
     def handle_get_booking(self, booking_id):
         conn = db.get_connection()
