@@ -1,3 +1,5 @@
+import heathrow_postcodes
+import dispatch_security
 """
 GA Chauffeur Services Limited - Dispatch & Fleet Management Server.
 Company: GA Chauffeur Services Limited
@@ -380,7 +382,7 @@ def settle_invoice_checkout(conn, invoice_id, *, expire=False):
 
 # Private Dispatch Console Authentication
 DISPATCH_ADMIN_USER = os.environ.get("DISPATCH_ADMIN_USER", "admin")
-DISPATCH_ADMIN_PASS = os.environ.get("DISPATCH_ADMIN_PASS", "GAChauffeurs2026!")
+DISPATCH_ADMIN_PASS = os.environ.get("DISPATCH_ADMIN_PASS", "")
 DISPATCH_USERS = os.environ.get("DISPATCH_USERS", "")
 
 def get_auth_token():
@@ -404,19 +406,19 @@ def verify_user_password(password, stored_hash):
 def authenticate_user(username, password):
     username = str(username or "").strip()
     password = str(password or "")
-    if username == DISPATCH_ADMIN_USER and password == DISPATCH_ADMIN_PASS:
+    if DISPATCH_ADMIN_PASS and username == DISPATCH_ADMIN_USER and secrets.compare_digest(password, DISPATCH_ADMIN_PASS):
         return {
             "id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin",
-            "role": "admin", "token": get_auth_token(),
+            "role": "admin",
         }
     if DISPATCH_USERS:
         for entry in DISPATCH_USERS.split(","):
             if ":" in entry:
                 u, p = entry.strip().split(":", 1)
-                if username == u and password == p:
+                if p and username == u and secrets.compare_digest(password, p):
                     return {
                         "id": 0, "username": u, "display_name": u,
-                        "role": "admin", "token": get_auth_token(),
+                        "role": "admin",
                     }
     try:
         with db.get_connection() as conn:
@@ -425,13 +427,9 @@ def authenticate_user(username, password):
                 (username,),
             ).fetchone()
             if row and verify_user_password(password, row["password_hash"]):
-                token = row["session_token"] or f"usr_{secrets.token_urlsafe(24)}"
-                if not row["session_token"]:
-                    conn.execute("UPDATE dispatch_users SET session_token=? WHERE id=?", (token, row["id"]))
                 return {
                     "id": row["id"], "username": row["username"],
                     "display_name": row["display_name"], "role": row["role"] or "staff",
-                    "token": token,
                 }
     except Exception:
         pass
@@ -442,62 +440,30 @@ def check_credentials(username, password):
     return authenticate_user(username, password) is not None
 
 
-def _lookup_token_user(token):
-    token = str(token or "").strip()
-    if not token:
+def security_identity(username):
+    if DISPATCH_ADMIN_PASS and username == DISPATCH_ADMIN_USER:
+        password_version = hashlib.sha256(DISPATCH_ADMIN_PASS.encode()).hexdigest()
+        return dict(id=0, username=username, display_name="Admin", role="admin",
+                    version=dispatch_security.credential_version(password_version, username))
+    for entry in DISPATCH_USERS.split(","):
+        if ":" in entry:
+            name, password = entry.strip().split(":", 1)
+            if password and name == username:
+                return dict(id=0, username=name, display_name=name, role="admin",
+                            version=dispatch_security.credential_version(hashlib.sha256(password.encode()).hexdigest(), name))
+    with db.get_connection() as conn:
+        row = conn.execute("SELECT * FROM dispatch_users WHERE username=? AND active=1 AND deleted_at IS NULL", (username,)).fetchone()
+    if not row:
         return None
-    if token == get_auth_token() or token == DISPATCH_ADMIN_PASS:
-        return {"id": 0, "username": DISPATCH_ADMIN_USER, "display_name": "Admin", "role": "admin"}
-    if token.startswith("usr_"):
-        try:
-            with db.get_connection() as conn:
-                row = conn.execute(
-                    "SELECT id, username, display_name, role FROM dispatch_users WHERE session_token=? AND active=1 AND deleted_at IS NULL",
-                    (token,),
-                ).fetchone()
-                if row:
-                    return dict(row)
-        except Exception:
-            pass
-    return None
+    return dict(id=row["id"], username=row["username"], display_name=row["display_name"], role=row["role"] or "staff",
+                version=dispatch_security.credential_version(hashlib.sha256(row["password_hash"].encode()).hexdigest(), row["username"]))
 
 
 def resolve_auth_user(headers, query=None):
-    # 0. Check query auth_token (used for instant iPhone PWA token restore)
-    if query:
-        q_tok = (query.get("auth_token") or [""])[0].strip()
-        user = _lookup_token_user(q_tok)
-        if user:
-            return user
+    return dispatch_security.session(headers, security_identity, getattr(_security_context, "ip", ""))
 
-    # 1. Check Cookie
-    cookie_str = headers.get("Cookie", "")
-    for part in cookie_str.split(";"):
-        piece = part.strip()
-        if piece.startswith("ga_dispatch_auth="):
-            user = _lookup_token_user(piece.split("=", 1)[1].strip())
-            if user:
-                return user
 
-    # 2. Check Authorization Header (Basic or Bearer)
-    auth_header = headers.get("Authorization", "")
-    if auth_header.startswith("Basic "):
-        try:
-            decoded = base64.b64decode(auth_header[6:]).decode("utf-8")
-            if ":" in decoded:
-                u, p = decoded.split(":", 1)
-                user = authenticate_user(u, p)
-                if user:
-                    return user
-        except Exception:
-            pass
-    elif auth_header.startswith("Bearer "):
-        user = _lookup_token_user(auth_header[7:].strip())
-        if user:
-            return user
-
-    return None
-
+_security_context = threading.local()
 
 def check_auth(headers, query=None):
     return resolve_auth_user(headers, query) is not None
@@ -578,7 +544,8 @@ def compute_live_locations(conn, now_london=None):
         item["distance_to_pickup_mi"] = None
         item["eta_minutes_to_pickup"] = None
         item["delay_minutes"] = 0
-        if item.get("latitude") is not None and item.get("pickup_lat") is not None:
+        item["eta_source"] = "distance_estimate"
+        if item.get("location_live") and item.get("job_status") in ("ASSIGNED", "ACCEPTED", "EN_ROUTE") and item.get("latitude") is not None and item.get("pickup_lat") is not None:
             crow_mi = haversine_miles(item["latitude"], item["longitude"], item["pickup_lat"], item["pickup_lng"])
             if crow_mi is not None:
                 road_mi = round(crow_mi * 1.32, 2)
@@ -896,27 +863,7 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="theme-color" content="#121715">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' fill='%23171f1b'/%3E%3Ctext x='4' y='28' fill='%23c9b894' font-family='Georgia' font-size='23'%3EGA%3C/text%3E%3C/svg%3E">
-        <script>
-          // Auto-restore persistent login from localStorage on iPhone Home Screen launch
-          (function() {
-            try {
-              var params = new URLSearchParams(window.location.search);
-              if (params.get('logged_out') === '1') {
-                localStorage.removeItem('ga_dispatch_saved_token');
-                localStorage.removeItem('ga_dispatch_saved_user');
-                localStorage.removeItem('ga_dispatch_saved_pass');
-              } else {
-                var savedToken = localStorage.getItem('ga_dispatch_saved_token');
-                if (savedToken && !sessionStorage.getItem('ga_auto_restored')) {
-                  sessionStorage.setItem('ga_auto_restored', '1');
-                  document.cookie = 'ga_dispatch_auth=' + savedToken + '; Path=/; Max-Age=31536000; SameSite=Lax';
-                  window.location.replace('/?auth_token=' + encodeURIComponent(savedToken));
-                  return;
-                }
-              }
-            } catch (e) {}
-          })();
-        </script>
+
   <style>
     * { box-sizing: border-box; }
     body {
@@ -1068,9 +1015,9 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
     </div>
     <span class="eyebrow">Private Operations</span>
     <h1>Dispatch Console</h1>
-    <p class="subtitle">Sign in once — your iPhone &amp; browser will remember your login automatically.</p>
+    <p class="subtitle">Sign in with your password and authenticator code. Remembered sessions stay on this network for up to 30 days.</p>
 
-    <div id="login-error" class="error-msg">Invalid username or password. Please try again.</div>
+    <div id="login-error" class="error-msg">The username, password or authenticator code was not accepted. Please try again.</div>
 
     <form id="login-form" method="POST" action="/api/login" autocomplete="on">
       <div class="form-group">
@@ -1083,41 +1030,19 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
       </div>
       <label class="remember-row">
         <input type="checkbox" id="remember-me" name="remember" value="1" checked>
-        <span>Save password &amp; stay logged in on this device</span>
+        <span>Remember this device on this network</span>
       </label>
-      <button type="submit" class="btn-submit" id="btn-login">Sign In &amp; Save Login</button>
+      <label for="otp">Authenticator code</label><input type="text" id="otp" name="otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required><button type="submit" class="btn-submit" id="btn-login">Sign in</button>
     </form>
     <div class="footer-note">
       gachauffeurs.co.uk • 1 Glebe Road, Stanmore • +44 7886 622082
     </div>
   </div>
-  <script>
-    (function() {
-      var params = new URLSearchParams(window.location.search);
-      if (params.get('error') === '1') {
-        document.getElementById('login-error').style.display = 'block';
-      }
-      try {
-        var su = localStorage.getItem('ga_dispatch_saved_user');
-        var sp = localStorage.getItem('ga_dispatch_saved_pass');
-        if (su) document.getElementById('username').value = su;
-        if (sp) document.getElementById('password').value = sp;
-      } catch (e) {}
 
-      document.getElementById('login-form').addEventListener('submit', function() {
-        try {
-          if (document.getElementById('remember-me').checked) {
-            localStorage.setItem('ga_dispatch_saved_user', document.getElementById('username').value.trim());
-            localStorage.setItem('ga_dispatch_saved_pass', document.getElementById('password').value);
-          } else {
-            localStorage.removeItem('ga_dispatch_saved_user');
-            localStorage.removeItem('ga_dispatch_saved_pass');
-            localStorage.removeItem('ga_dispatch_saved_token');
-          }
-        } catch (e) {}
-      });
-    })();
-  </script>
+<script>
+try { ['ga_dispatch_saved_pass', 'ga_dispatch_saved_token', 'ga_dispatch_saved_user'].forEach(k => localStorage.removeItem(k)); } catch (_) {}
+if (new URLSearchParams(location.search).has('error')) document.getElementById('login-error').style.display = 'block';
+</script>
 </body>
 </html>
 """
@@ -1441,7 +1366,12 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
         )
 
         route_priced = quote_service.requires_base_to_base_airport_pricing(pickup, dropoff)
-        if not route_priced and is_heathrow_or_lcy and in_heathrow_flat_zone:
+        postcode_band = heathrow_postcodes.transfer_band(pickup, dropoff)
+        if not route_priced and postcode_band is not None:
+            net_fare = cfg["heathrow_rate"] + (postcode_band - 1) * 15.0
+            service_label = "Heathrow Airport Transfer"
+            pricing_mode = "FIXED_AIRPORT"
+        elif not route_priced and is_heathrow_or_lcy and in_heathrow_flat_zone:
             net_fare = cfg["heathrow_rate"]
             service_label = "Heathrow / London City Airport Transfer"
             pricing_mode = "FIXED_AIRPORT"
@@ -1609,7 +1539,7 @@ def _inject_tracking_pixel(html_content, tracking_token):
     return html_content + img_tag
 
 
-def record_email_tracking_event(event_type, *, tracking_token=None, resend_email_id=None, notify=True):
+def record_email_tracking_event(event_type, *, tracking_token=None, resend_email_id=None, notify=True, webhook_event_id=None):
     """Update delivery/open status for a tracked email/invoice and notify Dispatch live."""
     ev = str(event_type or "").strip().lower()
     if ev in ("email.delivered", "delivered"):
@@ -1623,6 +1553,13 @@ def record_email_tracking_event(event_type, *, tracking_token=None, resend_email
 
     now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
     with db.get_connection() as conn:
+        if webhook_event_id:
+            dispatch_security.schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            added = conn.execute("INSERT OR IGNORE INTO verified_webhooks VALUES (?,?)", (webhook_event_id, int(time.time())))
+            if added.rowcount == 0:
+                return None
+            conn.execute("DELETE FROM verified_webhooks WHERE received<?", (int(time.time()) - 30 * 86400,))
         if tracking_token:
             row = conn.execute("SELECT * FROM email_tracking WHERE tracking_token = ?", (tracking_token,)).fetchone()
         elif resend_email_id:
@@ -2928,11 +2865,45 @@ def send_invoice2go_webhook(booking, invoice_number, net_fare, parking_fee, drop
         return False, f"Webhook error: {e}"
 
 
+def _resolve_booking_coords(address, raw_lat=None, raw_lng=None, fallback=None):
+    """Return explicit payload coordinates if valid, else geocode the address (never random Heathrow fallback)."""
+    try:
+        if raw_lat not in (None, "") and raw_lng not in (None, ""):
+            lat_f, lng_f = float(raw_lat), float(raw_lng)
+            if math.isfinite(lat_f) and math.isfinite(lng_f) and -90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0:
+                return lat_f, lng_f
+    except (TypeError, ValueError):
+        pass
+    addr = str(address or "").strip()
+    if addr.lower() == "as directed" and fallback:
+        return fallback
+    if addr:
+        pt = extra_stops_pricing._approx_coords(addr, os.environ.get("GOOGLE_MAPS_SERVER_KEY", "").strip())
+        if pt:
+            return float(pt[0]), float(pt[1])
+    return None, None
+
+
 class DispatchRequestHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
 
+    def security_request_context(self):
+        try:
+            _security_context.ip = dispatch_security.client_ip(self.headers, self.client_address[0])
+        except ValueError:
+            _security_context.ip = ""
+
     def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header("Strict-Transport-Security", "max-age=31536000")
+        frame_hosts = "'self' https://gachauffeurs.co.uk https://www.gachauffeurs.co.uk https://dispatch.gachauffeurs.co.uk"
+        self.send_header("Content-Security-Policy", "object-src 'none'; base-uri 'self'; frame-ancestors " + frame_hosts)
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)")
+        if (self.path or "").startswith("/api/"):
+            self.send_header("Cache-Control", "no-store")
+
         raw_path = (self.path or "")
         path_only = raw_path.split("?")[0].lower()
         if path_only in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/chauffeur-touch-v2.png"):
@@ -2946,7 +2917,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def log_message(self, format, *args):
-        sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]} {args[1]}\n")
+        sys.stderr.write(f"[{datetime.now().strftime('%H:%M:%S')}] {self.command} {urlparse(self.path).path}\n")
 
     def send_json(self, data, status_code=200, *, cache_control=None):
         body = json.dumps(data, default=str).encode("utf-8")
@@ -3094,6 +3065,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         super().do_HEAD()
 
     def do_GET(self):
+        self.security_request_context()
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -3179,6 +3151,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         # Logout endpoint
         if path == "/api/logout":
             self.send_response(302)
+            dispatch_security.logout(self.headers)
+            self.send_header("Set-Cookie", dispatch_security.cookie("",0))
             self.send_header("Set-Cookie", "ga_dispatch_auth=; Path=/; Max-Age=0")
             self.send_header("Location", "/?logged_out=1")
             self.end_headers()
@@ -3216,6 +3190,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             or path.startswith("/api/dispatch/reports")
             or path.startswith("/api/dispatch/users")
             or path.startswith("/api/dispatch/audit-logs")
+            or path == "/api/dispatch/backup"
         )
         if admin_only_get and not is_admin_request(self.headers, query):
             if path.startswith("/api/"):
@@ -3860,15 +3835,38 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
+        self.security_request_context()
         parsed = urlparse(self.path)
         path = parsed.path
 
-        content_length = int(self.headers.get("Content-Length", 0))
+        if self.headers.get("Transfer-Encoding"):
+            self.send_json({"error": "Unsupported request encoding."}, 400)
+            self.close_connection = True
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            content_length = -1
+        limit = 32 * 1024 * 1024 if path == "/api/dispatch/restore" else 8 * 1024 * 1024
+        if not 0 <= content_length <= limit:
+            self.send_json({"error": "Invalid request size."}, 413)
+            self.close_connection = True
+            return
+        # Signed provider webhooks do not use browser cookies or browser origins.
+        if (path == "/api/login" or dispatch_security.read_token(self.headers)) and path not in ("/api/webhooks/resend", "/api/flight-webhook"):
+            if not dispatch_security.valid_origin(self.headers):
+                self.send_json({"error": "Request origin was not recognised. Reload Dispatch and try again."}, 403)
+                self.close_connection = True
+                return
         post_data = self.rfile.read(content_length) if content_length > 0 else b"{}"
         try:
             payload = json.loads(post_data.decode("utf-8")) if post_data else {}
         except Exception:
             payload = {}
+
+        if not isinstance(payload, dict):
+            self.send_json({"error": "Expected a JSON object."}, 400)
+            return
 
         if path == "/api/flight-webhook":
             if len(post_data)>500000:
@@ -3895,21 +3893,37 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 username = str(payload.get("username", "")).strip()
                 password = str(payload.get("password", ""))
 
+            if not _security_context.ip:
+                self.send_json({"error": "Sign-in address verification is unavailable."}, 503)
+                return
+            if len(username) > 120 or len(password) > 1024:
+                self.send_json({"error": "Invalid sign-in details."}, 400)
+                return
+            if not dispatch_security.reserve_attempt(_security_context.ip,username):
+                self.send_json({"error":"Too many sign-in attempts. Try again in 15 minutes."},429);return
             user = authenticate_user(username, password)
+            otp=(form_fields.get("otp") or [""])[0] if is_form_post else str(payload.get("otp", ""))
+            if user and not dispatch_security.totp_secret(user["username"]):
+                self.send_json({"error":"Authenticator enrollment is required. Contact the administrator."},503);return
+            if user and not dispatch_security.verify_totp(user["username"],otp):user=None
             if user:
-                token = user["token"]
+                identity=security_identity(user["username"])
+                if not identity:
+                    self.send_json({"error":"Use your individual dispatch account."},403);return
+                remember=(form_fields.get("remember")==["1"]) if is_form_post else payload.get("remember") is True
+                token,session_age=dispatch_security.create_session(user,_security_context.ip,identity['version'],remember)
                 with db.get_connection() as conn:
                     record_user_audit(conn, user, "USER_LOGIN", "user", user["username"], f"Signed in ({user['role']})")
                 if is_form_post and return_to in ("/invoices.html", "/reports.html") and user["role"] != "admin":
                     return_to = "/"
-                cookie_header = f"ga_dispatch_auth={token}; Path=/; SameSite=Lax; Max-Age=31536000"
+                cookie_header = dispatch_security.cookie(token, session_age)
                 if is_form_post:
                     self.send_response(303)
                     self.send_header("Set-Cookie", cookie_header)
-                    self.send_header("Location", f"{return_to}?saved_token={token}" if return_to == "/" else return_to)
+                    self.send_header("Location", return_to)
                     self.end_headers()
                     return
-                body = json.dumps({"success": True, "token": token, "role": user["role"], "display_name": user["display_name"]}).encode("utf-8")
+                body = json.dumps({"success": True, "role": user["role"], "display_name": user["display_name"]}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -3928,12 +3942,14 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 return
 
         if path == "/api/webhooks/resend":
+            if not dispatch_security.verify_resend(post_data,self.headers):
+                self.send_json({"error":"Invalid webhook signature."},401);return
             if isinstance(payload, dict):
                 ev_type = str(payload.get("type") or "")
                 ev_data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
                 rid = str(ev_data.get("email_id") or ev_data.get("id") or "").strip()
                 if ev_type and rid:
-                    record_email_tracking_event(ev_type, resend_email_id=rid)
+                    record_email_tracking_event(ev_type, resend_email_id=rid, webhook_event_id=self.headers.get("svix-id"))
             self.send_json({"received": True})
             return
 
@@ -4328,6 +4344,9 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/dispatch/restore":
+            if not is_admin_request(self.headers):
+                self.send_json({"error": "Admin sign-in required."}, 403)
+                return
             if len(post_data) > 8_000_000:
                 self.send_json({"error": "This Dispatch backup is too large."}, 413)
                 return
@@ -5052,6 +5071,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         self.send_json({"booking": booking, "confirmations": confirmations, "actions": logs})
 
     def handle_create_booking(self, payload):
+        if (payload.get("test_no_charge") or str(payload.get("payment_mode", "")).upper()=="TEST_PREAUTH") and not check_auth(self.headers):
+            self.send_json({"error":"Staff sign-in is required for no-charge bookings."},403);return
         dispatch = payload.get("source") == "DISPATCH_PORTAL"
         if dispatch and not check_auth(self.headers):
             self.send_json({"error": "Sign in to create a dispatch booking."}, 401)
@@ -5153,13 +5174,19 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 pickup_lat, pickup_lng = (verified_quote["pickup_location"][k] for k in ("lat", "lng"))
                 dropoff_lat, dropoff_lng = (verified_quote["dropoff_location"][k] for k in ("lat", "lng"))
             else:
-                pickup_lat = float(payload.get("pickup_lat", 51.5074 + (random.random() - 0.5) * 0.08))
-                pickup_lng = float(payload.get("pickup_lng", -0.1278 + (random.random() - 0.5) * 0.08))
-                dropoff_lat = float(payload.get("dropoff_lat", 51.4700 + (random.random() - 0.5) * 0.08))
-                dropoff_lng = float(payload.get("dropoff_lng", -0.4543 + (random.random() - 0.5) * 0.08))
-                dlat = (dropoff_lat - pickup_lat) * 69.0
-                dlng = (dropoff_lng - pickup_lng) * 43.0
-                calculated_dist = max(round(math.sqrt(dlat*dlat + dlng*dlng), 1), 3.0)
+                pickup_lat, pickup_lng = _resolve_booking_coords(
+                    payload.get("pickup_address"), payload.get("pickup_lat"), payload.get("pickup_lng")
+                )
+                dropoff_lat, dropoff_lng = _resolve_booking_coords(
+                    payload.get("dropoff_address"), payload.get("dropoff_lat"), payload.get("dropoff_lng"),
+                    fallback=(pickup_lat, pickup_lng) if pickup_lat is not None else None,
+                )
+                if None not in (pickup_lat, pickup_lng, dropoff_lat, dropoff_lng):
+                    dlat = (dropoff_lat - pickup_lat) * 69.0
+                    dlng = (dropoff_lng - pickup_lng) * 43.0
+                    calculated_dist = max(round(math.sqrt(dlat*dlat + dlng*dlng) * 1.25, 1), 1.0)
+                else:
+                    calculated_dist = 10.0
                 calculated_dur = int(calculated_dist * 2.4 + 10)
                 distance_mi = float(payload.get("estimated_distance_mi", calculated_dist))
                 duration_min = int(payload.get("estimated_duration_min", calculated_dur))
@@ -5196,14 +5223,20 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             dropoff_lat, dropoff_lng = (verified_quote["dropoff_location"][k] for k in ("lat", "lng"))
 
         else:
-            pickup_lat = float(payload.get("pickup_lat", 51.5074 + (random.random() - 0.5) * 0.08))
-            pickup_lng = float(payload.get("pickup_lng", -0.1278 + (random.random() - 0.5) * 0.08))
-            dropoff_lat = float(payload.get("dropoff_lat", 51.4700 + (random.random() - 0.5) * 0.08))
-            dropoff_lng = float(payload.get("dropoff_lng", -0.4543 + (random.random() - 0.5) * 0.08))
+            pickup_lat, pickup_lng = _resolve_booking_coords(
+                payload.get("pickup_address"), payload.get("pickup_lat"), payload.get("pickup_lng")
+            )
+            dropoff_lat, dropoff_lng = _resolve_booking_coords(
+                payload.get("dropoff_address"), payload.get("dropoff_lat"), payload.get("dropoff_lng"),
+                fallback=(pickup_lat, pickup_lng) if pickup_lat is not None else None,
+            )
 
-            dlat = (dropoff_lat - pickup_lat) * 69.0
-            dlng = (dropoff_lng - pickup_lng) * 43.0
-            calculated_dist = max(round(math.sqrt(dlat*dlat + dlng*dlng), 1), 3.0)
+            if None not in (pickup_lat, pickup_lng, dropoff_lat, dropoff_lng):
+                dlat = (dropoff_lat - pickup_lat) * 69.0
+                dlng = (dropoff_lng - pickup_lng) * 43.0
+                calculated_dist = max(round(math.sqrt(dlat*dlat + dlng*dlng) * 1.25, 1), 1.0)
+            else:
+                calculated_dist = 10.0
             calculated_dur = int(calculated_dist * 2.4 + 10)
 
             distance_mi = float(payload.get("estimated_distance_mi", calculated_dist))
@@ -5240,6 +5273,11 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 except (ValueError,TypeError): pass
 
         # Credit Card Payment Pre-Authorization Processing (Strict Stripe Verification)
+        if None in (pickup_lat, pickup_lng, dropoff_lat, dropoff_lng):
+            conn.close()
+            self.send_json({"error": "The pickup or destination could not be verified. Choose a matching address suggestion and try again."}, 422)
+            return
+
         payment_method_id = payload.get("payment_method_id")
         confirmation_token = payload.get("confirmation_token")
         if confirmation_token and (
@@ -8149,6 +8187,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_driver_login(self, payload):
+        if not dispatch_security.reserve_attempt(getattr(_security_context,"ip",""),"driver:"+str(payload.get("identifier",""))):
+            self.send_json({"error":"Too many sign-in attempts."},429);return
         identifier = str(payload.get("identifier") or "").strip()
         pin = str(payload.get("pin") or "").strip()
         if not identifier or not pin:

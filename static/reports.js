@@ -294,7 +294,7 @@ async function openJobDetail(bookingId) {
     if (journey) {
       legendParts.push(`<span><span class="legend-swatch" style="background:#2563eb;"></span><strong>Leg 2 (Passenger Journey):</strong> A (Pickup) → B (Drop-off)</span>`);
     }
-    legendParts.push(`<span><strong>Pins:</strong> S = Start · A = Pickup · B = Drop-off · 1–N = GPS Actions</span>`);
+    legendParts.push(`<span><strong>Pins:</strong> S = Departure · A = Pickup · B = Drop-off</span>`);
     if ($('jd-map-legend')) $('jd-map-legend').innerHTML = legendParts.join('');
 
     $('jd-map-note').textContent = rt.has_live_breadcrumbs
@@ -345,6 +345,13 @@ async function openJobDetail(bookingId) {
       const amberArrow = { path: maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.5, strokeColor: '#ffffff', fillColor: '#d97706', fillOpacity: 1 };
       const blueArrow = { path: maps.SymbolPath.FORWARD_CLOSED_ARROW, scale: 2.7, strokeColor: '#ffffff', fillColor: '#2563eb', fillOpacity: 1 };
 
+      const keyPins = [];
+      const nearExistingPin = (pt, miles = 0.25) => keyPins.some(kp => {
+        const dLat = (pt.lat - kp.lat) * 69.0;
+        const dLng = (pt.lng - kp.lng) * 69.0 * Math.cos((pt.lat * Math.PI) / 180);
+        return Math.hypot(dLat, dLng) <= miles;
+      });
+
       // Draw Leg 1 (Approach to Pickup) real road polyline
       if (approach?.path?.length >= 2) {
         const path1 = approach.path.map(p => ({ lat: Number(p.lat), lng: Number(p.lng) }));
@@ -360,6 +367,7 @@ async function openJobDetail(bookingId) {
         });
         if (approach.start_point) {
           const sp = { lat: Number(approach.start_point.lat), lng: Number(approach.start_point.lng) };
+          keyPins.push(sp);
           bounds.extend(sp);
           const sm = new maps.Marker({
             map, position: sp,
@@ -388,31 +396,43 @@ async function openJobDetail(bookingId) {
         });
       }
 
-      if (b.pickup_lat && b.pickup_lng) {
-        const ptA = { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) };
+      const ptA = (b.pickup_lat != null && b.pickup_lng != null)
+        ? { lat: Number(b.pickup_lat), lng: Number(b.pickup_lng) }
+        : (journey?.start_point ? { lat: Number(journey.start_point.lat), lng: Number(journey.start_point.lng) }
+          : (approach?.end_point ? { lat: Number(approach.end_point.lat), lng: Number(approach.end_point.lng) } : null));
+      if (ptA) {
+        keyPins.push(ptA);
         bounds.extend(ptA);
         const mA = new maps.Marker({ map, position: ptA, label: { text: 'A', color: '#fff', fontWeight: '700' }, title: 'Pickup: ' + b.pickup_address,
           icon: { path: maps.SymbolPath.CIRCLE, scale: 12, fillColor: '#15803d', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 35 });
         const iwA = new maps.InfoWindow({ content: `<strong>Pickup (A)</strong><br>${esc(b.pickup_address)}` + (pickupWait ? `<br>Wait at pickup: ${esc(pickupWait.duration_label)} (${esc(pickupWait.started_hhmm)} → ${esc(pickupWait.ended_hhmm)})` : '') });
         mA.addListener('click', () => iwA.open({ map, anchor: mA }));
       }
-      gpsActions.forEach((a, i) => {
-        const pt = { lat: Number(a.lat), lng: Number(a.lng) };
-        bounds.extend(pt);
-        const info = `${a.action} at ${a.timestamp}` + (a.pickup_dist_mi != null ? ` · ${Number(a.pickup_dist_mi).toFixed(2)} mi from pickup` : '') + (a.dropoff_dist_mi != null ? ` · ${Number(a.dropoff_dist_mi).toFixed(2)} mi from drop-off` : '');
-        const m = new maps.Marker({ map, position: pt, label: { text: String(i + 1), color: '#17211c', fontWeight: '700' }, title: info,
-          icon: { path: maps.SymbolPath.CIRCLE, scale: 9, fillColor: '#e8d6ad', fillOpacity: 1, strokeColor: '#17211c', strokeWeight: 2 }, zIndex: 26 });
-        const iw = new maps.InfoWindow({ content: `<strong>${esc(a.action)}</strong><br>${esc(a.timestamp)}<br>${esc(a.details || '')}` });
-        m.addListener('click', () => iw.open({ map, anchor: m }));
-      });
-      if (b.dropoff_lat && b.dropoff_lng) {
-        const ptB = { lat: Number(b.dropoff_lat), lng: Number(b.dropoff_lng) };
+      const ptB = (b.dropoff_lat != null && b.dropoff_lng != null)
+        ? { lat: Number(b.dropoff_lat), lng: Number(b.dropoff_lng) }
+        : (journey?.end_point ? { lat: Number(journey.end_point.lat), lng: Number(journey.end_point.lng) } : null);
+      if (ptB) {
+        keyPins.push(ptB);
         bounds.extend(ptB);
         const mB = new maps.Marker({ map, position: ptB, label: { text: 'B', color: '#fff', fontWeight: '700' }, title: 'Drop-off: ' + b.dropoff_address,
           icon: { path: maps.SymbolPath.CIRCLE, scale: 12, fillColor: '#1d4ed8', fillOpacity: 1, strokeColor: '#fff', strokeWeight: 2 }, zIndex: 35 });
         const iwB = new maps.InfoWindow({ content: `<strong>Drop-off (B)</strong><br>${esc(b.dropoff_address)}` + (journey ? `<br>Journey A→B: ${esc(journey.duration_label)} · ${Number(journey.distance_miles || 0).toFixed(1)} mi` : '') });
         mB.addListener('click', () => iwB.open({ map, anchor: mB }));
       }
+      // Only show extra GPS pins when recorded away from S, A, and B (e.g. extra stop / alternate drop-off)
+      let extraPinIdx = 0;
+      gpsActions.forEach(a => {
+        const pt = { lat: Number(a.lat), lng: Number(a.lng) };
+        if (nearExistingPin(pt, 0.25)) return;
+        keyPins.push(pt);
+        extraPinIdx += 1;
+        bounds.extend(pt);
+        const info = `${a.action} at ${a.timestamp}` + (a.pickup_dist_mi != null ? ` · ${Number(a.pickup_dist_mi).toFixed(2)} mi from pickup` : '') + (a.dropoff_dist_mi != null ? ` · ${Number(a.dropoff_dist_mi).toFixed(2)} mi from drop-off` : '');
+        const m = new maps.Marker({ map, position: pt, label: { text: String(extraPinIdx), color: '#17211c', fontWeight: '700' }, title: info,
+          icon: { path: maps.SymbolPath.CIRCLE, scale: 9, fillColor: '#e8d6ad', fillOpacity: 1, strokeColor: '#17211c', strokeWeight: 2 }, zIndex: 26 });
+        const iw = new maps.InfoWindow({ content: `<strong>${esc(a.action)}</strong><br>${esc(a.timestamp)}<br>${esc(a.details || '')}` });
+        m.addListener('click', () => iw.open({ map, anchor: m }));
+      });
 
       if (!bounds.isEmpty()) map.fitBounds(bounds, 50);
     } catch (e) {

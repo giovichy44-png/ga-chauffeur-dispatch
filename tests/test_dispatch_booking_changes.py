@@ -11,6 +11,12 @@ import server
 
 
 class DispatchBookingChanges(unittest.TestCase):
+    def setUp(self):
+        # Isolate geocoding from the real network; manual-booking tests need verified coordinates.
+        lookup = patch.object(server.extra_stops_pricing, "_approx_coords", return_value=(51.51, -0.15))
+        lookup.start()
+        self.addCleanup(lookup.stop)
+
     def test_gatwick_area_to_heathrow_uses_return_route(self):
         fare = server.calculate_fare("mercedes_s_class", "Airport departure", "Crawley RH11", "Heathrow T2",
                                      base_to_base_miles=110, base_to_base_minutes=180)
@@ -19,7 +25,7 @@ class DispatchBookingChanges(unittest.TestCase):
         self.assertEqual(fare["net_fare"], 3 * vehicle["hourly_rate"] + 80 * vehicle["excess_mile_rate"])
         self.assertEqual(fare["parking_fee"], 0)
         fixed = server.calculate_fare("mercedes_s_class", None, "London NW11", "Heathrow T2")
-        self.assertEqual(fixed["net_fare"], vehicle["heathrow_rate"])
+        self.assertEqual(fixed["net_fare"], vehicle["heathrow_rate"] + 15)
 
     def test_dispatch_defaults_to_silent_and_both_jobs_share_invoice(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(db, "DB_FILE", str(Path(folder) / "test.db")), \
@@ -720,8 +726,11 @@ class DispatchBookingChanges(unittest.TestCase):
                     auth_ok = server.authenticate_user("elena", "StaffPass123!")
                     self.assertIsNotNone(auth_ok)
                     self.assertEqual(auth_ok["role"], "staff")
-                    self.assertTrue(auth_ok["token"].startswith("usr_"))
-                    staff_headers = {"Cookie": f"ga_dispatch_auth={auth_ok['token']}"}
+                    self.assertNotIn("token", auth_ok)
+                    identity = server.security_identity("elena")
+                    server._security_context.ip = "192.0.2.10"
+                    token, age = server.dispatch_security.create_session(auth_ok, "192.0.2.10", identity["version"])
+                    staff_headers = {"Cookie": server.dispatch_security.cookie(token, age)}
                     self.assertFalse(server.is_admin_request(staff_headers))
                     staff_user = server.resolve_auth_user(staff_headers)
                     self.assertEqual(staff_user["username"], "elena")
@@ -788,7 +797,9 @@ class DispatchBookingChanges(unittest.TestCase):
 
                     detail = dispatch_reports.job_audit_detail(conn, "BK-GPS1")
                     self.assertEqual(len(detail["actions"]), 1)
-                    self.assertAlmostEqual(detail["actions"][0]["pickup_dist_mi"], 5.6)
+                    # Address correction recalculates the old stored distance using
+                    # the geocoder fixture (51.51, -0.15): 5.62 miles.
+                    self.assertAlmostEqual(detail["actions"][0]["pickup_dist_mi"], 5.62)
 
                     # Pickup delay alerts (> 1 min late) have been removed per user request
                     live = server.compute_live_locations(conn, now_london=datetime.now())
