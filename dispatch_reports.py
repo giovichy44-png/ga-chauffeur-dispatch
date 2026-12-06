@@ -497,9 +497,47 @@ def _track_distance_miles(path):
     total = 0.0
     for a, b in zip(path, path[1:]):
         seg = extra_stops_pricing.haversine_miles(a["lat"], a["lng"], b["lat"], b["lng"]) or 0.0
-        if 0.002 <= seg <= 25.0:
+        if 0.002 <= seg <= 150.0:
             total += seg
     return round(total, 2)
+
+
+def _stitch_gps_road_path(raw_pts, start_pt=None, end_pt=None, server_key=""):
+    """Keep exact recorded GPS breadcrumbs while road-routing any gap (>0.45 mi) where the phone was locked or in navigation."""
+    pts = [{"lat": float(p["lat"]), "lng": float(p["lng"])} for p in (raw_pts or [])]
+    if start_pt:
+        s = {"lat": float(start_pt[0]), "lng": float(start_pt[1])}
+        if not pts or (extra_stops_pricing.haversine_miles(s["lat"], s["lng"], pts[0]["lat"], pts[0]["lng"]) or 0.0) > 0.08:
+            pts.insert(0, s)
+    if end_pt:
+        e = {"lat": float(end_pt[0]), "lng": float(end_pt[1])}
+        if not pts or (extra_stops_pricing.haversine_miles(pts[-1]["lat"], pts[-1]["lng"], e["lat"], e["lng"]) or 0.0) > 0.08:
+            pts.append(e)
+    if len(pts) < 2:
+        return pts, 0.0, False
+
+    stitched = [pts[0]]
+    total_mi = 0.0
+    had_gap_routed = False
+    for nxt in pts[1:]:
+        prev = stitched[-1]
+        seg = extra_stops_pricing.haversine_miles(prev["lat"], prev["lng"], nxt["lat"], nxt["lng"]) or 0.0
+        if seg < 0.002:
+            continue
+        if seg > 0.45:
+            routed = _compute_road_route([(prev["lat"], prev["lng"]), (nxt["lat"], nxt["lng"])], server_key=server_key)
+            if routed and len(routed.get("path") or []) >= 2 and routed.get("source") == "google_routes":
+                stitched.extend(routed["path"][1:])
+                total_mi += float(routed.get("distance_miles") or seg * 1.28)
+                had_gap_routed = True
+            else:
+                stitched.append(nxt)
+                total_mi += seg * 1.28
+                had_gap_routed = True
+        else:
+            stitched.append(nxt)
+            total_mi += seg
+    return stitched, round(total_mi, 2), had_gap_routed
 
 
 def _build_route_tracking(booking, actions, gps_track, stops, server_key=""):
@@ -554,9 +592,8 @@ def _build_route_tracking(booking, actions, gps_track, stops, server_key=""):
         start_addr = _reverse_geocode_cached(start_pt[0], start_pt[1], server_key=server_key)
         actual_min = diff_minutes(en_route, arrived)
         if len(en_route_bc) >= 2:
-            path = en_route_bc
-            dist_mi = _track_distance_miles(path)
-            road_summary = "Recorded Live GPS Track"
+            path, dist_mi, gap_routed = _stitch_gps_road_path(en_route_bc, start_pt=start_pt, end_pt=arrive_pt, server_key=server_key)
+            road_summary = "Recorded Live GPS + Road-Snapped Gaps" if gap_routed else "Recorded Live GPS Track"
             source = "gps_breadcrumbs"
         else:
             r1 = _compute_road_route([start_pt, arrive_pt], server_key=server_key)
@@ -601,9 +638,8 @@ def _build_route_tracking(booking, actions, gps_track, stops, server_key=""):
     if pob_pt and drop_pt:
         actual_min = diff_minutes(on_board, dropped)
         if len(pob_bc) >= 2:
-            path = pob_bc
-            dist_mi = _track_distance_miles(path)
-            road_summary = "Recorded Live GPS Track"
+            path, dist_mi, gap_routed = _stitch_gps_road_path(pob_bc, start_pt=pob_pt, end_pt=drop_pt, server_key=server_key)
+            road_summary = "Recorded Live GPS + Road-Snapped Gaps" if gap_routed else "Recorded Live GPS Track"
             source = "gps_breadcrumbs"
         else:
             waypoints = [pob_pt]
@@ -831,8 +867,8 @@ def _fetch_static_map_png(detail):
     return _render_tile_map_png(detail)
 
 
-def _render_tile_map_png(detail, width=1280, height=680):
-    """Render a real street map PNG using CartoDB Voyager / OpenStreetMap tiles + Pillow with route polylines and S/A/B pins."""
+def _render_tile_map_png(detail, width=1024, height=544):
+    """Render a real street map PNG using OpenStreetMap tiles + Pillow with route polylines and S/A/B pins."""
     try:
         from PIL import Image as PILImage, ImageDraw, ImageFont
     except Exception:
@@ -862,7 +898,7 @@ def _render_tile_map_png(detail, width=1280, height=680):
     min_lng = min(p[1] for p in pts)
     max_lng = max(p[1] for p in pts)
 
-    tile_px = 512
+    tile_px = 256
 
     def world_xy(lat, lng, z):
         n = float(1 << z)
@@ -895,7 +931,7 @@ def _render_tile_map_png(detail, width=1280, height=680):
     ty_start = max(0, int(math.floor(y0 / tile_px)))
     ty_end = min(n_tiles - 1, int(math.floor((y0 + height - 1) / tile_px)))
     coords = [(tx, ty) for tx in range(tx_start, tx_end + 1) for ty in range(ty_start, ty_end + 1)]
-    if len(coords) > 20:
+    if len(coords) > 30:
         return None
 
     ctx = _ssl_ctx()
@@ -903,15 +939,15 @@ def _render_tile_map_png(detail, width=1280, height=680):
     def fetch_tile(tx_ty):
         tx, ty = tx_ty
         wx = tx % n_tiles
-        sub = "abcd"[(tx + ty) % 4]
+        sub = "abc"[(tx + ty) % 3]
         urls = (
-            f"https://{sub}.basemaps.cartocdn.com/rastertiles/voyager/{zoom}/{wx}/{ty}@2x.png",
             f"https://tile.openstreetmap.org/{zoom}/{wx}/{ty}.png",
+            f"https://{sub}.tile.openstreetmap.fr/osmfr/{zoom}/{wx}/{ty}.png",
         )
         for u in urls:
             try:
-                req = urllib.request.Request(u, headers={"User-Agent": "GAChauffeurs-Dispatch/1.0 (https://dispatch.gachauffeurs.co.uk)"})
-                with urllib.request.urlopen(req, timeout=6, context=ctx) as resp:
+                req = urllib.request.Request(u, headers={"User-Agent": "GAChauffeurs-Dispatch/1.0 (+https://dispatch.gachauffeurs.co.uk)"})
+                with urllib.request.urlopen(req, timeout=7, context=ctx) as resp:
                     raw = resp.read()
                 if resp.status == 200 and len(raw) > 200:
                     im = PILImage.open(BytesIO(raw)).convert("RGB")
@@ -924,7 +960,7 @@ def _render_tile_map_png(detail, width=1280, height=680):
 
     canvas = PILImage.new("RGB", (width, height), (236, 240, 238))
     loaded = 0
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(coords)))) as pool:
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(coords)))) as pool:
         for tx, ty, im in pool.map(fetch_tile, coords):
             if im is not None:
                 canvas.paste(im, (int(round(tx * tile_px - x0)), int(round(ty * tile_px - y0))))
@@ -938,21 +974,21 @@ def _render_tile_map_png(detail, width=1280, height=680):
         wx, wy = world_xy(float(lat), float(lng), zoom)
         return (wx - x0, wy - y0)
 
-    def draw_route_line(path_pts, stroke_rgb, line_w=8):
+    def draw_route_line(path_pts, stroke_rgb, line_w=6):
         if not path_pts or len(path_pts) < 2:
             return
         xy = [to_px(p["lat"], p["lng"]) for p in path_pts]
         # White halo casing for clean contrast on street labels
-        draw.line(xy, fill=(255, 255, 255, 230), width=line_w + 5, joint="curve")
+        draw.line(xy, fill=(255, 255, 255, 230), width=line_w + 4, joint="curve")
         draw.line(xy, fill=stroke_rgb + (245,), width=line_w, joint="curve")
         r = (line_w + 1) / 2.0
         for px, py in (xy[0], xy[-1]):
             draw.ellipse((px - r, py - r, px + r, py + r), fill=stroke_rgb + (245,))
 
     if approach and len(approach.get("path") or []) >= 2:
-        draw_route_line(approach["path"], (217, 119, 6), line_w=7)
+        draw_route_line(approach["path"], (217, 119, 6), line_w=5)
     if journey and len(journey.get("path") or []) >= 2:
-        draw_route_line(journey["path"], (37, 99, 235), line_w=8)
+        draw_route_line(journey["path"], (37, 99, 235), line_w=6)
 
     font = None
     for font_path in (
@@ -963,28 +999,28 @@ def _render_tile_map_png(detail, width=1280, height=680):
     ):
         if os.path.exists(font_path):
             try:
-                font = ImageFont.truetype(font_path, 22)
+                font = ImageFont.truetype(font_path, 18)
                 break
             except Exception:
                 pass
     if font is None:
         try:
-            font = ImageFont.load_default(size=22)
+            font = ImageFont.load_default(size=18)
         except TypeError:
             font = ImageFont.load_default()
 
     small_font = None
     try:
-        small_font = ImageFont.load_default(size=14)
+        small_font = ImageFont.load_default(size=12)
     except TypeError:
         small_font = ImageFont.load_default()
 
-    def draw_pin(lat, lng, label, fill_rgb, radius=20):
+    def draw_pin(lat, lng, label, fill_rgb, radius=16):
         px, py = to_px(lat, lng)
         # Subtle drop shadow
-        draw.ellipse((px - radius - 2, py - radius + 1, px + radius + 2, py + radius + 5), fill=(15, 23, 42, 70))
+        draw.ellipse((px - radius - 2, py - radius + 1, px + radius + 2, py + radius + 4), fill=(15, 23, 42, 70))
         # White outer border + colored circle
-        draw.ellipse((px - radius - 3, py - radius - 3, px + radius + 3, py + radius + 3), fill=(255, 255, 255, 255))
+        draw.ellipse((px - radius - 2, py - radius - 2, px + radius + 2, py + radius + 2), fill=(255, 255, 255, 255))
         draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=fill_rgb + (255,))
         bbox = draw.textbbox((0, 0), label, font=font)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
@@ -992,18 +1028,18 @@ def _render_tile_map_png(detail, width=1280, height=680):
 
     if approach and approach.get("start_point"):
         sp = approach["start_point"]
-        draw_pin(sp["lat"], sp["lng"], "S", (217, 119, 6), radius=19)
+        draw_pin(sp["lat"], sp["lng"], "S", (217, 119, 6), radius=15)
     if b.get("pickup_lat") is not None and b.get("pickup_lng") is not None:
-        draw_pin(b["pickup_lat"], b["pickup_lng"], "A", (21, 128, 61), radius=21)
+        draw_pin(b["pickup_lat"], b["pickup_lng"], "A", (21, 128, 61), radius=17)
     if b.get("dropoff_lat") is not None and b.get("dropoff_lng") is not None:
-        draw_pin(b["dropoff_lat"], b["dropoff_lng"], "B", (29, 78, 216), radius=21)
+        draw_pin(b["dropoff_lat"], b["dropoff_lng"], "B", (29, 78, 216), radius=17)
 
     # Attribution pill
-    attr = "Map data © OpenStreetMap contributors · CARTO"
+    attr = "Map data © OpenStreetMap contributors"
     ab = draw.textbbox((0, 0), attr, font=small_font)
     aw, ah = ab[2] - ab[0], ab[3] - ab[1]
-    draw.rectangle((width - aw - 18, height - ah - 14, width - 4, height - 4), fill=(255, 255, 255, 205))
-    draw.text((width - aw - 11, height - ah - 10), attr, fill=(51, 65, 85, 235), font=small_font)
+    draw.rectangle((width - aw - 16, height - ah - 12, width - 4, height - 4), fill=(255, 255, 255, 215))
+    draw.text((width - aw - 10, height - ah - 8), attr, fill=(51, 65, 85, 240), font=small_font)
 
     out = BytesIO()
     canvas.save(out, format="PNG", optimize=True)

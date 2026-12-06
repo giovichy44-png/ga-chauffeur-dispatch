@@ -319,6 +319,59 @@ def settle_stripe_cancellation_payment(intent_id, mode="FULL_REFUND", charge_amo
     return cancel_stripe_booking_payment(intent_id)
 
 
+def issue_stripe_partial_refund(intent_id, refund_amount_gbp, reason=""):
+    """Issue a partial or full refund (or reduced capture on a pre-auth hold) via Stripe without cancelling the job."""
+    try:
+        refund_pence = int(round(float(refund_amount_gbp or 0.0) * 100))
+    except (ValueError, TypeError):
+        return None, "", "Invalid refund amount."
+    if refund_pence <= 0:
+        return None, "", "Refund amount must be greater than £0.00."
+    intent = stripe_api_request(f"payment_intents/{intent_id}", method="GET")
+    if intent.get("id") != intent_id:
+        return None, "", "Stripe payment could not be verified."
+    status = intent.get("status")
+    intent_pence = int(intent.get("amount_received") or intent.get("amount") or 0)
+    if status == "succeeded":
+        if intent_pence > 0 and refund_pence > intent_pence:
+            return None, "", f"Refund (£{refund_pence / 100.0:.2f}) cannot exceed the Stripe charge (£{intent_pence / 100.0:.2f})."
+        req_data = {"payment_intent": intent_id, "amount": str(refund_pence)}
+        if reason:
+            req_data["metadata[reason]"] = str(reason)[:200]
+        idem = f"ga-partial-refund-{intent_id}-{refund_pence}-{int(time.time() // 10)}"
+        refund = stripe_api_request("refunds", data=req_data, idempotency_key=idem)
+        res_status = refund.get("status")
+        if refund.get("id", "").startswith("re_") and res_status in ("succeeded", "pending", "requires_action"):
+            is_full = intent_pence > 0 and refund_pence >= intent_pence
+            new_pay_status = "REFUNDED" if is_full else "PARTIALLY_REFUNDED"
+            return (
+                new_pay_status,
+                refund["id"],
+                f"Stripe refund £{refund_pence / 100.0:.2f} ({refund['id']}) {res_status.replace('_', ' ')}.",
+            )
+        err_msg = (refund.get("error") or {}).get("message") if isinstance(refund, dict) else None
+        return None, "", err_msg or "Stripe did not accept the refund. Check Stripe dashboard."
+    if status == "requires_capture":
+        if intent_pence > 0 and refund_pence >= intent_pence:
+            cancelled = stripe_api_request(
+                f"payment_intents/{intent_id}/cancel",
+                idempotency_key=f"ga-refund-release-{intent_id}",
+            )
+            if cancelled.get("status") == "canceled":
+                return "HOLD_RELEASED", intent_id, f"Released full Stripe authorisation hold (£{intent_pence / 100.0:.2f})."
+            return None, "", "Could not release Stripe authorisation hold."
+        keep_pence = max(0, intent_pence - refund_pence)
+        cap = stripe_capture_hold(intent_id, amount_gbp=keep_pence / 100.0)
+        if cap.get("success"):
+            return (
+                "PARTIALLY_REFUNDED",
+                intent_id,
+                f"Captured reduced Stripe amount £{keep_pence / 100.0:.2f} (£{refund_pence / 100.0:.2f} released back to card).",
+            )
+        return None, "", f"Stripe reduced capture failed: {cap.get('error', 'Check Stripe dashboard.')}"
+    return None, "", f"Stripe payment status '{status}' cannot be refunded automatically."
+
+
 def stripe_create_checkout_session(amount_gbp, booking_ref, customer_email, customer_name, description):
     """Creates a Stripe Checkout Session link to email or WhatsApp directly to a client."""
     data = {
@@ -790,6 +843,8 @@ PUBLIC_PATHS = {
     "/api/driver/action",
     "/api/driver/status",
     "/api/driver/message",
+    "/api/driver/messages/delete",
+    "/api/driver/respond-amendment",
     "/api/driver/parking",
     "/favicon.ico",
     "/manifest.json",
@@ -841,6 +896,8 @@ def is_public_request(method, path):
         "/api/driver/action",
         "/api/driver/status",
         "/api/driver/message",
+        "/api/driver/messages/delete",
+        "/api/driver/respond-amendment",
         "/api/driver/parking"
     ):
         return True
@@ -1470,11 +1527,19 @@ def broadcast_event(event_type, data):
         notice = "You have a new message from the chauffeur"
     if notice:
         dispatch_push.notify(notice)
-    if event_type in ("booking_updated", "amendment_requested", "chauffeur_allocated"):
+    if event_type in ("booking_updated", "amendment_requested", "chauffeur_allocated") and data.get("notify_driver") is not False:
         with db.get_connection() as conn:
-            allocation = conn.execute("SELECT chauffeur_id FROM bookings WHERE id = ?", (data.get("booking_id"),)).fetchone()
-        if allocation and allocation["chauffeur_id"]:
-            dispatch_push.notify("A booking has been allocated to you" if event_type == "chauffeur_allocated" else notice, scope=allocation["chauffeur_id"])
+            allocation = conn.execute(
+                "SELECT chauffeur_id, status, confirmation_code, customer_name FROM bookings WHERE id = ?",
+                (data.get("booking_id"),),
+            ).fetchone()
+        if allocation and allocation["chauffeur_id"] and allocation["status"] not in ("COMPLETED", "CANCELLED", "DELETED"):
+            driver_msg = (
+                "A booking has been allocated to you"
+                if event_type == "chauffeur_allocated"
+                else (data.get("driver_push_text") or notice)
+            )
+            dispatch_push.notify(driver_msg, scope=allocation["chauffeur_id"])
     if event_type in ("chauffeur_removed", "chauffeur_allocated") and data.get("old_chauffeur_id"):
         dispatch_push.notify("A booking has been removed from your jobs", scope=data["old_chauffeur_id"])
     elif event_type == "driver_message" and data.get("sender_role") == "DISPATCH" and data.get("chauffeur_id"):
@@ -4059,7 +4124,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                                 elapsed_s = now - prev_t
                             except Exception:
                                 elapsed_s = 999
-                            if moved_mi is not None and moved_mi < 0.01 and elapsed_s < 20:
+                            if moved_mi is not None and moved_mi < 0.015 and elapsed_s < 25:
                                 should_log_bc = False
                         if should_log_bc:
                             conn.execute(
@@ -4096,6 +4161,14 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/driver/message":
             self.handle_driver_message(payload)
+            return
+
+        if path == "/api/driver/messages/delete":
+            self.handle_driver_delete_messages(payload)
+            return
+
+        if path == "/api/driver/respond-amendment":
+            self.handle_driver_respond_amendment(payload)
             return
 
         # Check authentication for private POST endpoints
@@ -4347,7 +4420,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             if not is_admin_request(self.headers):
                 self.send_json({"error": "Admin sign-in required."}, 403)
                 return
-            if len(post_data) > 8_000_000:
+            if len(post_data) > 25_000_000:
                 self.send_json({"error": "This Dispatch backup is too large."}, 413)
                 return
             result, status = dispatch_restore.restore(payload)
@@ -4581,6 +4654,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             parts = path.split("/")
             booking_id = parts[3]
             self.handle_reinstate_booking(booking_id, payload)
+            return
+
+        if path.endswith("/refund"):
+            if not is_admin_request(self.headers):
+                self.send_json({"error": "Admin sign-in required to issue refunds."}, 403)
+                return
+            parts = path.split("/")
+            booking_id = parts[3]
+            self.handle_refund_booking(booking_id, payload)
             return
 
         bk_att_upload = re.fullmatch(r"/api/bookings/([^/]+)/attachments", path)
@@ -5940,10 +6022,22 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                        large_cases=large_cases, medium_cases=medium_cases, hand_luggage=hand_luggage,
                        special_requests=special_requests, stops=encoded_stops, total_fare=total_fare)
         note = booking_alerts.describe_changes(booking, changes)
+        driver_note = booking_alerts.describe_driver_changes(booking, changes)
+        is_finished = booking.get("status") in ("COMPLETED", "CANCELLED", "DELETED")
+        should_notify_driver = bool(booking.get("chauffeur_id") and not is_finished and driver_note)
+        # Only attach chauffeur_id when an active job's actual journey details changed (never for email/corporate/notification toggles or completed jobs)
+        self.log_booking_action(
+            conn, real_id,
+            booking.get("chauffeur_id") if should_notify_driver else None,
+            "DISPATCH_AMENDED_BOOKING",
+            "Dispatch account",
+            driver_note if should_notify_driver else note,
+        )
         if corporate_account_saved:
-            note = (note + " " if note else "") + f"Added {corporate_account_saved['email']} as Corporate Account ({corporate_account_saved['company_name']})."
-        self.log_booking_action(conn, real_id, booking.get("chauffeur_id"), "DISPATCH_AMENDED_BOOKING",
-                                "Dispatch account", note)
+            self.log_booking_action(
+                conn, real_id, None, "CORPORATE_ACCOUNT_LINKED", "Dispatch account",
+                f"Added {corporate_account_saved['email']} as Corporate Account ({corporate_account_saved['company_name']}).",
+            )
         grouped = cursor.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (real_id,)).fetchone()
         if grouped:
             dispatch_invoices.refresh_corporate_invoice(conn, grouped["invoice_id"])
@@ -5952,7 +6046,11 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             dispatch_invoices.from_booking(conn, {**updated, "captured_booking_amount": 0}, completed=True)
         conn.commit()
         conn.close()
-        broadcast_event("booking_updated", {"booking_id": real_id})
+        broadcast_event("booking_updated", {
+            "booking_id": real_id,
+            "notify_driver": should_notify_driver,
+            "driver_push_text": f"{booking.get('confirmation_code')} · {customer_name} · {driver_note}" if should_notify_driver else "",
+        })
         confirmation_sent = False
         queued_meta = None
         if payload.get("send_confirmation") is True:
@@ -6268,13 +6366,20 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 "special_requests": req_notes
             }
             cursor.execute("UPDATE bookings SET pending_amendment = ?, updated_at = ? WHERE id = ?", (json.dumps(amend_obj), now_str, real_id))
-            self.log_booking_action(conn, real_id, booking.get("chauffeur_id"), "AMENDMENT_REQUESTED_2H",
+            amend_driver_note = booking_alerts.describe_driver_changes(booking, amend_obj) or booking_alerts.describe_changes(booking, amend_obj)
+            is_finished = booking.get("status") in ("COMPLETED", "CANCELLED", "DELETED")
+            self.log_booking_action(conn, real_id, booking.get("chauffeur_id") if not is_finished else None, "AMENDMENT_REQUESTED_2H",
                                     "Customer · " + booking["customer_name"],
-                                    booking_alerts.describe_changes(booking, amend_obj))
+                                    amend_driver_note)
             conn.commit()
             conn.close()
 
-            broadcast_event("amendment_requested", {"booking_id": real_id, "confirmation_code": code})
+            broadcast_event("amendment_requested", {
+                "booking_id": real_id,
+                "confirmation_code": code,
+                "notify_driver": not is_finished,
+                "driver_push_text": f"{code} · {booking.get('customer_name')} · Requested: {amend_driver_note}",
+            })
             proposed_stops = "".join(f"<li>{html.escape(stop)}</li>" for stop in stops)
             alert_html = f"""
             <div style="font-family:sans-serif;background:#121715;color:#edf0ea;padding:24px;border:2px solid #f59e0b;border-radius:8px;max-width:600px;">
@@ -6326,13 +6431,19 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         changes = dict(pickup_datetime=req_dt, pickup_address=req_pu, dropoff_address=req_do, stops=encoded_stops,
                        customer_phone=req_phone, flight_number=req_flight, passenger_count=req_pax,
                        large_cases=req_lg, medium_cases=req_md, hand_luggage=req_hd, special_requests=req_notes)
-        self.log_booking_action(conn, real_id, booking.get("chauffeur_id"), "CUSTOMER_AMENDED_BOOKING",
+        cust_driver_note = booking_alerts.describe_driver_changes(booking, changes) or booking_alerts.describe_changes(booking, changes)
+        is_finished = booking.get("status") in ("COMPLETED", "CANCELLED", "DELETED")
+        self.log_booking_action(conn, real_id, booking.get("chauffeur_id") if not is_finished else None, "CUSTOMER_AMENDED_BOOKING",
                                 "Customer · " + booking["customer_name"],
-                                booking_alerts.describe_changes(booking, changes))
+                                cust_driver_note)
         conn.commit()
         conn.close()
 
-        broadcast_event("booking_updated", {"booking_id": real_id})
+        broadcast_event("booking_updated", {
+            "booking_id": real_id,
+            "notify_driver": not is_finished,
+            "driver_push_text": f"{code} · {booking.get('customer_name')} · {cust_driver_note}",
+        })
         _, delivery_status = self._send_booking_confirmation(real_id, {"recipient_email": booking.get("customer_email")})
         self.send_json({"success": True, "mode": "UPDATED", "confirmation_sent": delivery_status == 200})
         return
@@ -6399,11 +6510,17 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 amend.get("special_requests", booking.get("special_requests", "")),
                 now_str, real_id
             ))
-            self.log_booking_action(conn, real_id, booking.get("chauffeur_id"), "CUSTOMER_AMENDMENT_APPROVED",
-                                    "Dispatch account", booking_alerts.describe_changes(booking, amend))
+            approved_driver_note = booking_alerts.describe_driver_changes(booking, amend) or booking_alerts.describe_changes(booking, amend)
+            is_finished = booking.get("status") in ("COMPLETED", "CANCELLED", "DELETED")
+            self.log_booking_action(conn, real_id, booking.get("chauffeur_id") if not is_finished else None, "CUSTOMER_AMENDMENT_APPROVED",
+                                    "Dispatch account", approved_driver_note)
             conn.commit()
             conn.close()
-            broadcast_event("booking_updated", {"booking_id": real_id})
+            broadcast_event("booking_updated", {
+                "booking_id": real_id,
+                "notify_driver": not is_finished,
+                "driver_push_text": f"{code} · {booking.get('customer_name')} · {approved_driver_note}",
+            })
             if booking.get("send_booking_confirmation", 1):
                 self.handle_send_booking_confirmation(real_id, {"recipient_email": booking.get("customer_email")})
             else:
@@ -6554,6 +6671,109 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             "total_fare": total_fare,
             "invoice_id": invoice_id,
             "invoice_number": dispatch_invoices.number(invoice_id) if invoice_id else None,
+        })
+
+    def handle_refund_booking(self, booking_id, payload):
+        """Issue a partial or full refund/service credit on a Stripe card booking or corporate/invoice booking and reflect it on the invoice."""
+        conn = db.get_connection()
+        cursor = conn.cursor()
+        row = cursor.execute(
+            "SELECT * FROM bookings WHERE id = ? OR confirmation_code = ?",
+            (booking_id, booking_id),
+        ).fetchone()
+        if not row:
+            conn.close()
+            self.send_json({"error": "Booking not found."}, 404)
+            return
+        booking = dict(row)
+        real_id = booking["id"]
+        code = booking.get("confirmation_code") or real_id
+        current_total = round(float(booking.get("total_fare") or booking.get("fare_amount") or 0.0), 2)
+        if current_total <= 0:
+            conn.close()
+            self.send_json({"error": "This booking has £0.00 remaining balance to refund."}, 400)
+            return
+        try:
+            refund_gbp = round(float((payload or {}).get("refund_amount") or 0.0), 2)
+        except (ValueError, TypeError):
+            conn.close()
+            self.send_json({"error": "Enter a valid refund amount in £."}, 400)
+            return
+        if refund_gbp <= 0 or refund_gbp > current_total + 0.005:
+            conn.close()
+            self.send_json({"error": f"Refund amount must be between £0.01 and £{current_total:.2f}."}, 400)
+            return
+        refund_gbp = min(refund_gbp, current_total)
+        refund_pence = int(round(refund_gbp * 100))
+        reason = str((payload or {}).get("reason") or "").strip()[:240]
+
+        intent_id = str(booking.get("stripe_payment_intent_id") or "").strip()
+        stripe_refund_id = ""
+        payment_note = ""
+        new_payment_status = booking.get("payment_status") or "PENDING"
+
+        if intent_id and intent_id.startswith("pi_"):
+            st_status, stripe_refund_id, payment_note = issue_stripe_partial_refund(intent_id, refund_gbp, reason=reason)
+            if not st_status:
+                conn.close()
+                self.send_json({"error": payment_note}, 502)
+                return
+            new_payment_status = st_status
+        else:
+            is_full = refund_gbp >= current_total - 0.005
+            if str(booking.get("payment_method") or "").upper() == "CORPORATE_INVOICE" or str(new_payment_status).upper() == "CORPORATE_INVOICE":
+                new_payment_status = "REFUNDED" if is_full else "CORPORATE_INVOICE"
+                payment_note = f"Corporate invoice credit of £{refund_gbp:.2f} applied."
+            else:
+                new_payment_status = "REFUNDED" if is_full else "PARTIALLY_REFUNDED"
+                payment_note = f"Service refund/credit of £{refund_gbp:.2f} recorded."
+
+        # Reflect on the individual or corporate invoice BEFORE lowering booking total so fresh invoices preserve original lines
+        invoice_id = dispatch_invoices.apply_booking_refund(
+            conn, booking, refund_pence, reason=reason, stripe_refund_id=stripe_refund_id
+        )
+
+        new_total = round(max(0.0, current_total - refund_gbp), 2)
+        prev_refund = float(booking.get("refund_amount") or 0.0)
+        total_refunded = round(prev_refund + refund_gbp, 2)
+        has_vat = float(booking.get("vat_amount") or 0.0) > 0
+        if has_vat:
+            vat_credit = round(refund_gbp - (refund_gbp / 1.20), 2)
+            net_credit = round(refund_gbp - vat_credit, 2)
+            new_vat = round(max(0.0, float(booking.get("vat_amount") or 0.0) - vat_credit), 2)
+            new_fare = round(max(0.0, float(booking.get("fare_amount") or 0.0) - net_credit), 2)
+        else:
+            new_vat = float(booking.get("vat_amount") or 0.0)
+            new_fare = round(max(0.0, float(booking.get("fare_amount") or 0.0) - refund_gbp), 2)
+
+        prev_reason = str(booking.get("refund_reason") or "").strip()
+        combined_reason = " | ".join(filter(None, [prev_reason, reason]))[:400]
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            """UPDATE bookings
+               SET fare_amount = ?, vat_amount = ?, total_fare = ?,
+                   refund_amount = ?, refund_reason = ?, payment_status = ?, updated_at = ?
+               WHERE id = ?""",
+            (new_fare, new_vat, new_total, total_refunded, combined_reason, new_payment_status, now_str, real_id),
+        )
+        inv_label = f" · Reflected on invoice {dispatch_invoices.number(invoice_id)}" if invoice_id else ""
+        details = f"Refunded / credited £{refund_gbp:.2f} on {code}" + (f" ({reason})" if reason else "") + f". {payment_note} New booking total: £{new_total:.2f}{inv_label}."
+        # chauffeur_id=None so chauffeurs never receive notifications about financial refunds
+        self.log_booking_action(conn, real_id, None, "BOOKING_REFUNDED", "Dispatch account", details)
+        conn.commit()
+        conn.close()
+        broadcast_event("booking_updated", {"booking_id": real_id, "notify_driver": False})
+        self.send_json({
+            "success": True,
+            "booking_id": real_id,
+            "refund_amount": refund_gbp,
+            "total_refunded": total_refunded,
+            "new_total_fare": new_total,
+            "payment_status": new_payment_status,
+            "stripe_refund_id": stripe_refund_id,
+            "invoice_id": invoice_id,
+            "invoice_number": dispatch_invoices.number(invoice_id) if invoice_id else None,
+            "details": details,
         })
 
     def handle_reinstate_booking(self, booking_id, payload):
@@ -8247,10 +8467,23 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         atts_by_booking = list_booking_attachments_by_booking(conn)
         for j in jobs:
             j["attachments"] = atts_by_booking.get(j["id"], [])
+        history_jobs = [dict(r) for r in cursor.execute("""
+            SELECT id, confirmation_code, customer_name, customer_phone,
+                   pickup_address, pickup_unit, dropoff_address, dropoff_unit,
+                   pickup_datetime, flight_number, passenger_count, luggage_count,
+                   special_requests, hours_booked, service_type, stops, status, vehicle_class,
+                   parking_fee,
+                   COALESCE(assigned_vehicle_model, ?) AS vehicle_model,
+                   COALESCE(assigned_vehicle_plate, ?) AS license_plate
+            FROM bookings
+            WHERE chauffeur_id = ? AND status = 'COMPLETED'
+            ORDER BY pickup_datetime DESC, id DESC
+            LIMIT 100
+        """, (ch["vehicle_model"], ch["license_plate"], ch["id"])).fetchall()]
         messages = [dict(r) for r in reversed(cursor.execute("""
             SELECT * FROM driver_messages
-            WHERE chauffeur_id = ?1 AND (
-                id IN (SELECT id FROM driver_messages WHERE chauffeur_id = ?1 ORDER BY id DESC LIMIT 80)
+            WHERE chauffeur_id = ?1 AND COALESCE(deleted_by_driver, 0) = 0 AND (
+                id IN (SELECT id FROM driver_messages WHERE chauffeur_id = ?1 AND COALESCE(deleted_by_driver, 0) = 0 ORDER BY id DESC LIMIT 80)
                 OR (sender_role = 'DISPATCH' AND NOT EXISTS (
                     SELECT 1 FROM alert_receipts
                     WHERE scope = 'driver:' || ?1 AND alert_key = 'message:' || driver_messages.id
@@ -8265,7 +8498,13 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             ch.update({field: current_job[field] for field in ("vehicle_model", "license_plate")})
         ch.pop("driver_pin", None)
         ch.pop("driver_token", None)
-        self.send_json({"chauffeur": ch, "jobs": jobs, "messages": messages, "pending_alerts": alerts})
+        self.send_json({
+            "chauffeur": ch,
+            "jobs": jobs,
+            "history_jobs": history_jobs,
+            "messages": messages,
+            "pending_alerts": alerts,
+        })
 
     def handle_driver_action(self, payload):
         token = str(payload.get("token") or "").strip()
@@ -8350,6 +8589,127 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         }
         broadcast_event("driver_message", msg_obj)
         self.send_json({"success": True, "message_obj": msg_obj})
+
+    def handle_driver_delete_messages(self, payload):
+        """Allow chauffeur to delete an individual message or clear previous messages from their Driver App view (audit log stays preserved)."""
+        token = str((payload or {}).get("token") or "").strip()
+        if not token:
+            self.send_json({"error": "Driver sign-in required."}, 401)
+            return
+        conn = db.get_connection()
+        ch_row = conn.execute("SELECT id FROM chauffeurs WHERE driver_token = ? AND archived_at IS NULL", (token,)).fetchone()
+        if not ch_row:
+            conn.close()
+            self.send_json({"error": "Invalid driver token."}, 401)
+            return
+        ch_id = ch_row["id"]
+        scope = f"driver:{ch_id}"
+        clear_all = bool((payload or {}).get("clear_all"))
+        msg_id = (payload or {}).get("message_id")
+        if clear_all:
+            ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM driver_messages WHERE chauffeur_id = ? AND COALESCE(deleted_by_driver, 0) = 0", (ch_id,)
+            ).fetchall()]
+            conn.execute("UPDATE driver_messages SET deleted_by_driver = 1 WHERE chauffeur_id = ?", (ch_id,))
+            conn.executemany(
+                "INSERT OR IGNORE INTO alert_receipts (scope, alert_key) VALUES (?, ?)",
+                ((scope, f"message:{mid}") for mid in ids),
+            )
+            deleted = len(ids)
+        elif msg_id is not None:
+            try:
+                mid = int(msg_id)
+            except (ValueError, TypeError):
+                conn.close()
+                self.send_json({"error": "Invalid message id."}, 400)
+                return
+            res = conn.execute(
+                "UPDATE driver_messages SET deleted_by_driver = 1 WHERE id = ? AND chauffeur_id = ?",
+                (mid, ch_id),
+            )
+            conn.execute("INSERT OR IGNORE INTO alert_receipts (scope, alert_key) VALUES (?, ?)", (scope, f"message:{mid}"))
+            deleted = res.rowcount
+        else:
+            conn.close()
+            self.send_json({"error": "Specify message_id or clear_all."}, 400)
+            return
+        conn.commit()
+        conn.close()
+        self.send_json({"success": True, "deleted": deleted})
+
+    def handle_driver_respond_amendment(self, payload):
+        """Record whether chauffeur can make an updated booking on time; immediately alert Dispatch if they cannot."""
+        token = str((payload or {}).get("token") or "").strip()
+        decision = str((payload or {}).get("decision") or "").strip().upper()
+        booking_id = str((payload or {}).get("booking_id") or "").strip()
+        alert_key = str((payload or {}).get("alert_key") or "").strip()
+        note = str((payload or {}).get("note") or "").strip()[:300]
+        if not token or decision not in ("CAN_MAKE_IT", "CANNOT_MAKE_IT") or not booking_id:
+            self.send_json({"error": "Missing token, booking_id, or valid decision."}, 400)
+            return
+        conn = db.get_connection()
+        cursor = conn.cursor()
+        ch_row = cursor.execute("SELECT * FROM chauffeurs WHERE driver_token = ? AND archived_at IS NULL", (token,)).fetchone()
+        if not ch_row:
+            conn.close()
+            self.send_json({"error": "Invalid driver token."}, 401)
+            return
+        ch = dict(ch_row)
+        bk_row = cursor.execute(
+            "SELECT * FROM bookings WHERE id = ? OR confirmation_code = ?",
+            (booking_id, booking_id),
+        ).fetchone()
+        if not bk_row:
+            conn.close()
+            self.send_json({"error": "Booking not found."}, 404)
+            return
+        bk = dict(bk_row)
+        real_id = bk["id"]
+        code = bk.get("confirmation_code") or real_id
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        scope = f"driver:{ch['id']}"
+        if alert_key and re.fullmatch(r"booking:[0-9]{1,18}", alert_key):
+            cursor.execute("INSERT OR IGNORE INTO alert_receipts (scope, alert_key) VALUES (?, ?)", (scope, alert_key))
+
+        if decision == "CAN_MAKE_IT":
+            details = f"Chauffeur {ch['name']} confirmed they can make the updated booking {code} on time."
+            if note:
+                details += f" Note: {note}"
+            self.log_booking_action(conn, real_id, ch["id"], "DRIVER_CONFIRMED_AMENDMENT", f"Driver · {ch['name']}", details)
+            conn.commit()
+            conn.close()
+            broadcast_event("booking_updated", {"booking_id": real_id, "notify_driver": False})
+            self.send_json({"success": True, "decision": decision, "details": details})
+            return
+
+        details = f"URGENT: Chauffeur {ch['name']} CANNOT make the updated time/changes for {code} ({bk.get('customer_name')}, pickup {bk.get('pickup_datetime')}). Contact driver immediately."
+        if note:
+            details += f" Driver note: {note}"
+        self.log_booking_action(conn, real_id, ch["id"], "DRIVER_CANNOT_MAKE_AMENDMENT", f"Driver · {ch['name']}", details)
+        msg_text = f"🚨 {code} ({bk.get('customer_name')}): Unable to make the updated booking on time" + (f" — {note}" if note else " — please contact me / reallocate.")
+        cursor.execute(
+            """INSERT INTO driver_messages (chauffeur_id, booking_id, sender_role, sender_name, message, is_read, created_at)
+               VALUES (?, ?, 'DRIVER', ?, ?, 0, ?)""",
+            (ch["id"], real_id, ch["name"], msg_text, now_str),
+        )
+        msg_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        dispatch_push.notify(f"URGENT · {ch['name']} cannot make updated {code} on time!")
+        broadcast_event("driver_message", {
+            "id": msg_id,
+            "chauffeur_id": ch["id"],
+            "chauffeur_name": ch["name"],
+            "license_plate": ch["license_plate"],
+            "booking_id": real_id,
+            "sender_role": "DRIVER",
+            "sender_name": ch["name"],
+            "message": msg_text,
+            "is_read": 0,
+            "created_at": now_str,
+        })
+        broadcast_event("booking_updated", {"booking_id": real_id, "notify_driver": False})
+        self.send_json({"success": True, "decision": decision, "details": details})
 
     def handle_get_driver_messages(self, query):
         ch_id = (query.get("chauffeur_id") or [""])[0].strip()

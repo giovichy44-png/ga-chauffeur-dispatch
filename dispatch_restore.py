@@ -75,6 +75,8 @@ def restore(snapshot):
                 for record in records:
                     if not isinstance(record, dict):
                         raise ValueError("Invalid backup record.")
+                    if table == "queued_emails" and str(record.get("status") or "").upper() == "QUEUED":
+                        record = {**record, "status": "RETRIEVED"}
                     columns = [field for field in fields if field in record]
                     if not columns:
                         raise ValueError("Backup record has no supported fields.")

@@ -977,6 +977,7 @@ function runDispatchJobAction(bookingId, select) {
     delete: id => changeBookingArchive(id, "delete"),
     restore: id => changeBookingArchive(id, "restore"),
     reinstate: reinstateCompletedBooking,
+    refund: openRefundBookingModal,
     email: sendBookingConfirmationEmail,
     editInvoice: openBookingInvoice,
     invoice: requestTaxInvoice,
@@ -1126,6 +1127,7 @@ function renderCdsDispatchTable(filtered) {
             <option value="allocate">Allocate chauffeur and vehicle</option>
             ${b.chauffeur_id ? '<option value="unallocate">Remove chauffeur (leave unallocated)</option>' : ''}
             ${b.status === 'COMPLETED' ? '<option value="reinstate">↩️ Reinstate completed booking</option>' : ''}
+            ${Number(b.total_fare || b.fare_amount || 0) > 0 && b.status !== 'DELETED' ? '<option value="refund">💸 Partial / Custom refund</option>' : ''}
             ${b.status === 'DELETED' ? '<option value="restore">Restore booking</option>' : `<option value="edit">Edit booking</option>
             <option value="duplicate">Duplicate booking</option>
             <option value="delete">Delete test booking</option>`}
@@ -1252,6 +1254,7 @@ function renderCdsDispatchTable(filtered) {
               ${parseFloat(dropFee) > 0 ? `<div style="display:flex;justify-content:space-between;color:#38bdf8;"><span>Airport Parking (Drop-off):</span><span>+£${dropFee}</span></div>` : ''}
               ${parseFloat(congFee) > 0 ? `<div style="display:flex;justify-content:space-between;color:#facc15;"><span>Congestion Charge:</span><span>+£${congFee}</span></div>` : ''}
               <div style="display:flex;justify-content:space-between;color:var(--text-muted);"><span>VAT (20%):</span><span style="color:#fff;">£${vatFee}</span></div>
+              ${Number(b.refund_amount || 0) > 0 ? `<div style="display:flex;justify-content:space-between;color:#f87171;font-weight:700;"><span>Refunded / Credited${b.refund_reason ? ` (${escapeHtml(b.refund_reason)})` : ''}:</span><span>-£${Number(b.refund_amount).toFixed(2)}</span></div>` : ''}
               <div style="display:flex;justify-content:space-between;color:var(--gold);font-weight:700;font-size:14px;border-top:1px solid var(--border);margin-top:4px;padding-top:4px;">
                 <span>Total (${escapeHtml((b.payment_status || 'PENDING').replace('_', ' '))}):</span>
                 <span>£${fareVal} GBP</span>
@@ -1269,6 +1272,7 @@ function renderCdsDispatchTable(filtered) {
                   : `<button type="button" class="excel-act-btn gold" onclick="createOrOpenBookingInvoice('${b.id}')">🧾 Create Invoice</button>`}
                 <button type="button" class="excel-act-btn" onclick="requestTaxInvoice('${b.id}')">Request tax invoice</button>
                 ${b.payment_status === 'PRE_AUTHORIZED' ? `<button type="button" class="excel-act-btn" style="border-color:#4ade80;color:#4ade80;" onclick="captureBookingPayment('${b.id}', ${b.total_fare || b.fare_amount})">💳 Capture £${fareVal}</button>` : ''}
+                ${Number(b.total_fare || b.fare_amount || 0) > 0 && b.status !== 'DELETED' ? `<button type="button" class="excel-act-btn" style="border-color:#38bdf8;background:rgba(14,165,233,0.16);color:#7dd3fc;font-weight:700;" onclick="openRefundBookingModal('${b.id}')">💸 Partial / Custom Refund</button>` : ''}
                 ${b.status !== 'CANCELLED' ? `<button type="button" class="excel-act-btn" style="border-color:#ef4444;background:rgba(220,38,38,0.16);color:#fca5a5;font-weight:700;" onclick="openCancelBookingModal('${b.id}')">❌ Cancel &amp; Refund / Fee</button>` : ''}
               </div>
             </div>
@@ -1447,6 +1451,88 @@ window.submitEmailAttachments = async function(e) {
     alert('Failed to send attachments.');
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = 'Send to Client ↗'; }
+  }
+};
+
+let activeRefundBookingTotal = 0;
+let activeRefundIsStripe = false;
+window.openRefundBookingModal = function(bookingId) {
+  const b = (App.bookings || []).find(x => x.id === bookingId);
+  if (!b) return;
+  activeRefundBookingTotal = Number(b.total_fare || b.fare_amount || 0);
+  activeRefundIsStripe = Boolean(b.stripe_payment_intent_id && String(b.stripe_payment_intent_id).startsWith('pi_'));
+  document.getElementById('refund-booking-id').value = b.id;
+  document.getElementById('refund-modal-title').textContent = `💸 Partial / Custom Refund · ${b.confirmation_code}`;
+  const prevRef = Number(b.refund_amount || 0);
+  const payDesc = activeRefundIsStripe
+    ? '💳 Stripe Card Payment (refund sent directly back to customer card + reflected on invoice)'
+    : '🏢 Corporate / Invoice Booking (service credit line added directly to invoice)';
+  document.getElementById('refund-booking-summary').innerHTML =
+    `<strong>${escapeHtml(b.customer_name || '')}</strong> · ${escapeHtml(b.pickup_datetime || '')}<br>` +
+    `${payDesc}<br>` +
+    `Current Remaining Total: <strong>£${activeRefundBookingTotal.toFixed(2)}</strong>` +
+    (prevRef > 0 ? ` &nbsp;·&nbsp; Previously refunded: <strong>£${prevRef.toFixed(2)}</strong>` : '');
+  const inp = document.getElementById('refund-custom-amount');
+  inp.max = activeRefundBookingTotal.toFixed(2);
+  inp.value = (activeRefundBookingTotal / 2).toFixed(2);
+  document.getElementById('refund-reason').value = '';
+  updateRefundPreview();
+  openModal('modal-refund-booking');
+};
+
+window.setRefundPercent = function(pct) {
+  const inp = document.getElementById('refund-custom-amount');
+  if (!inp) return;
+  const val = Math.round(activeRefundBookingTotal * (pct / 100) * 100) / 100;
+  inp.value = val.toFixed(2);
+  updateRefundPreview();
+};
+
+window.updateRefundPreview = function() {
+  const hint = document.getElementById('refund-preview-hint');
+  if (!hint) return;
+  const refAmt = Math.max(0, Number(document.getElementById('refund-custom-amount')?.value || 0));
+  const remaining = Math.max(0, activeRefundBookingTotal - refAmt);
+  const pct = activeRefundBookingTotal > 0 ? Math.round((refAmt / activeRefundBookingTotal) * 100) : 0;
+  hint.innerHTML = activeRefundIsStripe
+    ? `Refunding <strong>£${refAmt.toFixed(2)} (${pct}%)</strong> via Stripe back to card · New net total: <strong>£${remaining.toFixed(2)}</strong>`
+    : `Crediting <strong>£${refAmt.toFixed(2)} (${pct}%)</strong> onto invoice · New net total: <strong>£${remaining.toFixed(2)}</strong>`;
+};
+
+window.submitRefundBookingModal = async function(e) {
+  e.preventDefault();
+  const bookingId = document.getElementById('refund-booking-id').value;
+  const refundAmt = parseFloat(document.getElementById('refund-custom-amount')?.value || '0');
+  const reason = document.getElementById('refund-reason')?.value.trim() || '';
+  if (!Number.isFinite(refundAmt) || refundAmt <= 0 || refundAmt > activeRefundBookingTotal + 0.005) {
+    alert(`Enter a refund amount between £0.01 and £${activeRefundBookingTotal.toFixed(2)}.`);
+    return;
+  }
+  const confirmMsg = activeRefundIsStripe
+    ? `Issue a £${refundAmt.toFixed(2)} Stripe card refund and update the invoice?`
+    : `Apply a £${refundAmt.toFixed(2)} refund/credit to this booking and update the invoice?`;
+  if (!confirm(confirmMsg)) return;
+  const btn = document.getElementById('btn-confirm-refund');
+  if (btn) { btn.disabled = true; btn.textContent = 'Processing Refund…'; }
+  try {
+    const res = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}/refund`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refund_amount: refundAmt, reason })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      alert(data.error || 'Could not process refund.');
+      return;
+    }
+    closeModal('modal-refund-booking');
+    showToast(`✅ ${data.details || 'Refund applied and reflected on invoice.'}`);
+    App.renderedJobRows = '';
+    loadData();
+  } catch (err) {
+    alert('Failed to process refund.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Issue Refund & Update Invoice'; }
   }
 };
 
@@ -4254,20 +4340,32 @@ async function reviewDispatchAlert() {
 
 async function downloadDispatchBackup() {
   const status = document.getElementById('dispatch-backup-result');
+  const filename = `dispatch-backup-${new Date().toISOString().slice(0, 10)}.json`;
   try {
+    const macDownloader = window.webkit?.messageHandlers?.dispatchDownloads;
+    if (macDownloader) {
+      macDownloader.postMessage({
+        url: new URL('/api/dispatch/backup', window.location.origin).href,
+        filename,
+        folder: ''
+      });
+      if (status) status.textContent = `Saving ${filename} to your Downloads folder…`;
+      return;
+    }
     const response = await fetch('/api/dispatch/backup');
     if (!response.ok) throw Error('Could not download the Dispatch backup.');
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `dispatch-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    link.download = filename;
     document.body.append(link);
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (status) status.textContent = `Downloaded ${filename} to your Downloads folder.`;
   } catch (error) {
-    status.textContent = error.message;
+    if (status) status.textContent = error.message;
   }
 }
 

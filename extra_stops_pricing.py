@@ -177,7 +177,7 @@ def _analyze_gps_track(breadcrumbs, pickup_coords, dropoff_coords, maps_key="", 
             if (t - anchor_t) >= 120.0:
                 p_dist = haversine_miles(anchor["latitude"], anchor["longitude"], pickup_coords[0], pickup_coords[1]) if pickup_coords else 99.0
                 d_dist = haversine_miles(anchor["latitude"], anchor["longitude"], dropoff_coords[0], dropoff_coords[1]) if dropoff_coords else 99.0
-                if (p_dist or 0) > 0.35 and (d_dist or 0) > 0.35:
+                if (p_dist or 0) > 0.35 and (d_dist or 0) > 2.0:
                     if not any(
                         (haversine_miles(anchor["latitude"], anchor["longitude"], s["lat"], s["lng"]) or 0) < 0.25
                         for s in detected_stops
@@ -205,7 +205,8 @@ def _analyze_gps_track(breadcrumbs, pickup_coords, dropoff_coords, maps_key="", 
         dropoff_dev_mi = haversine_miles(
             actual_dropoff_pt[0], actual_dropoff_pt[1], dropoff_coords[0], dropoff_coords[1]
         )
-        if dropoff_dev_mi is not None and dropoff_dev_mi >= 0.35:
+        # Allow a 2.0-mile grace radius around booked drop-off in case chauffeur forgets to tap Complete immediately
+        if dropoff_dev_mi is not None and dropoff_dev_mi > 2.0:
             different_dropoff = {
                 "lat": actual_dropoff_pt[0],
                 "lng": actual_dropoff_pt[1],
@@ -290,7 +291,7 @@ def evaluate_extra_stop_charge(booking, vehicle_cfg, breadcrumbs=None, maps_key=
         has_gps_stop = (
             bool(diff_dropoff)
             or bool(gps_info["detected_stops"])
-            or (gps_extra_mi >= 1.5 and gps_extra_min >= 8.0)
+            or (gps_extra_mi >= 2.5 and gps_extra_min >= 10.0)
         )
         if not has_gps_stop:
             return None

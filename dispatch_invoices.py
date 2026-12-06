@@ -134,7 +134,10 @@ def annotate(conn, invoice):
     invoice["items"] = json.dumps(items)
     payments = [dict(row) for row in conn.execute("SELECT * FROM invoice_payments WHERE invoice_id=? ORDER BY id", (invoice["id"],))]
     invoice["payments"] = payments
-    invoice["paid_pence"] = sum(row["amount_pence"] for row in payments if row["kind"] == "payment")
+    raw_paid = sum(row["amount_pence"] for row in payments if row["kind"] == "payment")
+    raw_refunded = sum(row["amount_pence"] for row in payments if row["kind"] == "refund")
+    invoice["refunded_pence"] = raw_refunded
+    invoice["paid_pence"] = max(0, raw_paid - raw_refunded)
     invoice["deducted_pence"] = sum(row["amount_pence"] for row in payments if row["kind"] == "deduction")
     invoice["balance_pence"] = max(0, invoice["total_pence"] - invoice["paid_pence"] - invoice["deducted_pence"])
     invoice["paid"] = int(invoice["total_pence"] > 0 and not invoice["balance_pence"])
@@ -469,6 +472,65 @@ def attach_booking_to_corporate_invoice(conn, booking, name):
     if individual:
         conn.execute("DELETE FROM invoices WHERE id=?", (individual["id"],))
     return corporate_invoice_for_booking(conn, booking, name)
+
+
+def apply_booking_refund(conn, booking, refund_pence, reason="", stripe_refund_id=""):
+    """Reflect a partial or full booking refund/credit directly on its individual or corporate invoice."""
+    refund_pence = int(refund_pence or 0)
+    if refund_pence <= 0:
+        return None
+    bid = booking["id"]
+    ref = booking.get("confirmation_code") or bid
+    grouped = conn.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (bid,)).fetchone()
+    invoice_id = grouped["invoice_id"] if grouped else None
+    if not invoice_id:
+        indiv = conn.execute("SELECT id FROM invoices WHERE booking_id=? AND archived_at IS NULL", (bid,)).fetchone()
+        invoice_id = indiv["id"] if indiv else None
+    if not invoice_id:
+        is_corp = str(booking.get("payment_method") or "").upper() == "CORPORATE_INVOICE" or str(booking.get("payment_status") or "").upper() == "CORPORATE_INVOICE"
+        if is_corp or booking.get("status") == "COMPLETED" or str(booking.get("payment_status") or "").upper() in ("PAID", "PARTIALLY_REFUNDED", "REFUNDED"):
+            invoice_id, _ = from_booking(conn, booking, completed=(booking.get("status") == "COMPLETED"))
+    if not invoice_id:
+        return None
+    row = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+    if not row:
+        return None
+    inv = annotate(conn, row)
+    items = json.loads(inv["items"] or "[]")
+    has_vat = bool(int(inv.get("vat_pence") or 0) > 0 or str(inv.get("vat_percent") or "").strip() == "20")
+    if has_vat:
+        net_credit = int(rounded(Decimal(refund_pence) / Decimal("1.20")))
+        vat_credit = refund_pence - net_credit
+    else:
+        net_credit = refund_pence
+        vat_credit = 0
+    clean_reason = clean(reason, "refund reason", 180) if reason else ""
+    desc = f"{ref} · Refund / Service Credit" + (f" ({clean_reason})" if clean_reason else "")
+    if stripe_refund_id:
+        desc += f" · Stripe {stripe_refund_id}"
+    items.append(dict(description=desc, quantity="1", unit_pence=-net_credit, amount_pence=-net_credit))
+    new_subtotal = max(0, int(inv["subtotal_pence"] or 0) - net_credit)
+    new_vat = max(0, int(inv["vat_pence"] or 0) - vat_credit)
+    new_total = max(0, int(inv["total_pence"] or 0) - refund_pence)
+    conn.execute(
+        """UPDATE invoices SET items=?, subtotal_pence=?, vat_pence=?, total_pence=?, manually_edited=1
+           WHERE id=?""",
+        (json.dumps(items), new_subtotal, new_vat, new_total, invoice_id),
+    )
+    if inv["paid_pence"] > 0:
+        ledger_refund = min(refund_pence, inv["paid_pence"])
+        memo_parts = [clean_reason or "Service refund / credit"]
+        if stripe_refund_id:
+            memo_parts.append(f"Stripe {stripe_refund_id}")
+        ext_ref = f"refund:{bid}:{stripe_refund_id}" if stripe_refund_id else None
+        conn.execute(
+            """INSERT OR IGNORE INTO invoice_payments(invoice_id,kind,amount_pence,noted_on,memo,external_ref)
+               VALUES (?,?,?,?,?,?)""",
+            (invoice_id, "refund", ledger_refund, today().isoformat(), " · ".join(memo_parts)[:250], ext_ref),
+        )
+    refreshed = annotate(conn, conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone())
+    conn.execute("UPDATE invoices SET paid=? WHERE id=?", (refreshed["paid"], invoice_id))
+    return invoice_id
 
 
 def from_booking(conn, booking, *, completed=False, corporate_name=""):

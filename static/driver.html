@@ -235,8 +235,34 @@
     .nav-link {
       color: #38bdf8;
       text-decoration: none;
-      font-size: 11.5px;
+      font-size: 12px;
       font-weight: 700;
+    }
+    button.nav-link {
+      background: transparent;
+      border: none;
+      padding: 0;
+      font-family: inherit;
+      cursor: pointer;
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    .driver-ctrl-pill {
+      background: rgba(201, 184, 148, 0.14);
+      border: 1px solid rgba(201, 184, 148, 0.45);
+      color: #f5e6c4;
+      padding: 7px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 700;
+      cursor: pointer;
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    .driver-ctrl-pill[aria-pressed="true"] {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: rgba(16, 185, 129, 0.55);
+      color: #6ee7b7;
     }
     .action-grid {
       display: grid;
@@ -443,9 +469,143 @@
       z-index: 1000;
       display: none;
     }
-    #driver-persistent-alert { position:sticky; top:0; z-index:10; border-color:#fca5a5; background:#472422; }
-    #driver-persistent-alert.driver-message-only { border-color:#9ac9f6; background:#1a3344; }
+    #driver-persistent-alert {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      border: 2px solid #f87171;
+      background: #2b1313;
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+    }
+    #driver-persistent-alert.driver-message-only {
+      border-color: #60a5fa;
+      background: #132536;
+    }
     #driver-persistent-alert[hidden], #driver-persistent-alert [hidden] { display:none !important; }
+    #driver-persistent-heading {
+      display: block;
+      font-size: 17px;
+      font-weight: 800;
+      color: #fecaca;
+      letter-spacing: 0.02em;
+      margin-bottom: 10px;
+    }
+    #driver-persistent-alert.driver-message-only #driver-persistent-heading { color: #bfdbfe; }
+    .driver-alert-card {
+      background: rgba(12, 17, 15, 0.85);
+      border: 1.5px solid rgba(248, 113, 113, 0.55);
+      border-radius: 10px;
+      padding: 13px 14px;
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .driver-alert-card.msg-card {
+      border-color: rgba(96, 165, 250, 0.55);
+    }
+    .driver-alert-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .driver-alert-ref {
+      font-family: monospace;
+      font-size: 15px;
+      font-weight: 800;
+      color: #121715;
+      background: var(--gold);
+      padding: 3px 9px;
+      border-radius: 6px;
+    }
+    .driver-alert-pax {
+      font-size: 17px;
+      font-weight: 800;
+      color: #ffffff;
+    }
+    .driver-alert-body {
+      font-size: 16px;
+      line-height: 1.45;
+      color: #fef3c7;
+      font-weight: 600;
+    }
+    .driver-alert-question {
+      font-size: 13.5px;
+      color: #cbd5e1;
+      font-weight: 600;
+      padding-top: 6px;
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+    }
+    .driver-alert-actions {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 8px;
+      margin-top: 2px;
+    }
+    .driver-btn-confirm {
+      background: #10b981;
+      color: #042f1a;
+      border: none;
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+      width: 100%;
+    }
+    .driver-btn-cannot {
+      background: rgba(239, 68, 68, 0.22);
+      color: #fecaca;
+      border: 1.5px solid #ef4444;
+      border-radius: 8px;
+      padding: 11px 14px;
+      font-size: 14.5px;
+      font-weight: 800;
+      cursor: pointer;
+      width: 100%;
+    }
+    .driver-btn-view {
+      background: rgba(201, 184, 148, 0.18);
+      color: #f5e6c4;
+      border: 1px solid rgba(201, 184, 148, 0.5);
+      border-radius: 8px;
+      padding: 11px 14px;
+      font-size: 15px;
+      font-weight: 800;
+      cursor: pointer;
+      width: 100%;
+      text-align: center;
+    }
+    .msg-bubble-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .msg-del-btn {
+      background: transparent;
+      border: none;
+      color: inherit;
+      opacity: 0.65;
+      font-size: 13px;
+      line-height: 1;
+      cursor: pointer;
+      padding: 2px 4px;
+      flex-shrink: 0;
+    }
+    .msg-del-btn:hover { opacity: 1; }
+    .job-card.history-card {
+      border-color: var(--border);
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+    }
+    .status-pill.completed-pill {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+      border-color: rgba(16, 185, 129, 0.45);
+    }
     .swipe-box { position:relative; display:grid; place-items:center; min-height:54px; margin-top:6px; background:#242c25; color:var(--gold); border:1px solid #655e49; border-radius:12px; font-weight:700; }
     .swipe-box label { pointer-events:none; padding-inline:56px; text-align:center; }
     .driver-swipe { position:absolute; inset:0; margin:0; width:100%; height:100%; appearance:none; background:transparent; cursor:grab; touch-action:pan-y; }
@@ -521,16 +681,16 @@
 
     <!-- SCREEN 1: ALLOCATED JOBS SCREEN (SEPARATE FROM MESSAGES) -->
     <div id="screen-jobs" class="driver-screen active-screen">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-        <button type="button" class="nav-link" id="driver-location-toggle" aria-pressed="false" onclick="toggleDriverLocation()">Share live location</button>
-        <button type="button" class="nav-link" id="chauffeur-phone-push" onclick="enableChauffeurPush(this)">Enable phone notifications</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <button type="button" class="driver-ctrl-pill" id="driver-location-toggle" aria-pressed="false" onclick="toggleDriverLocation()">📍 Share live location</button>
+        <button type="button" class="driver-ctrl-pill" id="chauffeur-phone-push" onclick="enableChauffeurPush(this)">🔔 Enable phone notifications</button>
       </div>
-      <p id="driver-location-status" role="status" style="margin:-6px 0 0;font-size:12px;color:var(--muted);">Enable live location for active trips while this app is open.</p>
+      <p id="driver-location-status" role="status" style="margin:-6px 0 0;font-size:12px;color:var(--muted);">Live GPS records your route automatically every 15 seconds while on an active trip.</p>
 
       <section id="sec-jobs">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;">
           <div class="eyebrow" style="margin:0;">Allocated Dispatch Jobs (<span id="dp-job-count">0</span>)</div>
-          <span style="font-size:11px;color:var(--muted);" id="dp-sync-indicator">Live Sync Active</span>
+          <button type="button" class="driver-ctrl-pill" style="padding:5px 10px;font-size:11.5px;" onclick="switchDriverScreen('history')">📜 Job History (<span id="dp-hist-btn-count">0</span>)</button>
         </div>
         <div id="dp-jobs-list" style="display:flex;flex-direction:column;gap:14px;">
           <!-- Populated dynamically -->
@@ -538,18 +698,38 @@
       </section>
     </div>
 
-    <!-- SCREEN 2: MESSAGES SCREEN (SEPARATE FROM JOBS) -->
+    <!-- SCREEN 2: JOB HISTORY SCREEN -->
+    <div id="screen-history" class="driver-screen">
+      <section id="sec-history">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+          <div>
+            <button type="button" class="nav-link" onclick="switchDriverScreen('jobs')" style="margin-bottom:4px;display:inline-block;">← Back to Active Jobs</button>
+            <div class="eyebrow" style="margin:0;">Completed Journeys (<span id="dp-history-count">0</span>)</div>
+          </div>
+        </div>
+        <div id="dp-history-list" style="display:flex;flex-direction:column;gap:14px;">
+          <!-- Populated dynamically -->
+        </div>
+      </section>
+    </div>
+
+    <!-- SCREEN 3: MESSAGES SCREEN (SEPARATE FROM JOBS) -->
     <div id="screen-messages" class="driver-screen">
       <section class="card" id="sec-chat">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
           <div>
             <button type="button" class="nav-link" onclick="switchDriverScreen('jobs')" style="margin-bottom:6px;display:inline-block;">← Back to Jobs</button>
             <div class="eyebrow" style="margin:0;">Direct Dispatch Comms</div>
             <h3 style="font-size:16px;color:#fff;">💬 Messages</h3>
           </div>
-          <a href="tel:+447886622082" style="background:rgba(201,184,148,0.15);border:1px solid var(--gold);color:var(--gold);text-decoration:none;padding:6px 10px;border-radius:6px;font-size:11.5px;font-weight:700;white-space:nowrap;">
-            📞 Call Control
-          </a>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button type="button" id="btn-clear-driver-msgs" onclick="clearAllDriverMessages()" style="background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.45);color:#fca5a5;padding:6px 10px;border-radius:6px;font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;">
+              🗑 Clear Messages
+            </button>
+            <a href="tel:+447886622082" style="background:rgba(201,184,148,0.15);border:1px solid var(--gold);color:var(--gold);text-decoration:none;padding:6px 10px;border-radius:6px;font-size:11.5px;font-weight:700;white-space:nowrap;">
+              📞 Call Control
+            </a>
+          </div>
         </div>
 
         <div class="chat-messages" id="dp-chat-box">
@@ -595,6 +775,10 @@
       <span>My Jobs</span>
       <span class="d-badge" id="nav-job-badge" style="display:none;">0</span>
     </button>
+    <button type="button" class="d-tab" id="driver-history-tab" onclick="switchDriverScreen('history')">
+      <span style="font-size:18px;">📜</span>
+      <span>History</span>
+    </button>
     <button type="button" class="d-tab" id="driver-chat-tab" onclick="openDispatchMessages()">
       <span style="font-size:18px;">💬</span>
       <span>Messages</span>
@@ -614,10 +798,12 @@
       token: '',
       chauffeur: null,
       jobs: [],
+      historyJobs: [],
       messages: [],
       audioCtx: null,
       pendingAlerts: [],
-      alertTimer: null
+      alertTimer: null,
+      shownAmendPopupKeys: new Set()
     };
 
     function getDriverAudioCtx() {
@@ -671,12 +857,12 @@
     }
 
     function switchDriverScreen(screen) {
-      const target = ['jobs', 'messages', 'profile'].includes(screen) ? screen : 'jobs';
+      const target = ['jobs', 'history', 'messages', 'profile'].includes(screen) ? screen : 'jobs';
       DriverApp.activeScreen = target;
       document.querySelectorAll('.driver-screen').forEach(el => {
         el.classList.toggle('active-screen', el.id === 'screen-' + target);
       });
-      const tabMap = { jobs: 'driver-jobs-tab', messages: 'driver-chat-tab', profile: 'driver-profile-tab' };
+      const tabMap = { jobs: 'driver-jobs-tab', history: 'driver-history-tab', messages: 'driver-chat-tab', profile: 'driver-profile-tab' };
       document.querySelectorAll('.d-tab').forEach(b => b.classList.remove('active'));
       const activeBtn = document.getElementById(tabMap[target]);
       if (activeBtn) activeBtn.classList.add('active');
@@ -684,6 +870,9 @@
       if (target === 'messages') {
         const box = document.getElementById('dp-chat-box');
         if (box) box.scrollTop = box.scrollHeight;
+      }
+      if (target === 'history') {
+        renderDriverHistory();
       }
     }
 
@@ -756,9 +945,24 @@
 
     let driverLocationSession = null;
     let driverLocationRequest = Promise.resolve();
+    let driverWakeLock = null;
 
     const tripLocationStatuses = ['EN_ROUTE', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'];
     const locationPreference = () => 'ga_share_location:' + DriverApp.chauffeur?.id;
+
+    async function acquireDriverWakeLock() {
+      try {
+        if ('wakeLock' in navigator && !driverWakeLock && !document.hidden) {
+          driverWakeLock = await navigator.wakeLock.request('screen');
+          driverWakeLock.addEventListener('release', () => { driverWakeLock = null; });
+        }
+      } catch (_) {}
+    }
+
+    function releaseDriverWakeLock() {
+      try { driverWakeLock?.release?.(); } catch (_) {}
+      driverWakeLock = null;
+    }
 
     function sendDriverLocation(payload, token) {
       driverLocationRequest = driverLocationRequest.catch(() => {}).then(async () => {
@@ -767,7 +971,7 @@
         try {
           const response = await fetch('/api/driver/location', {
             method:'POST', headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({token, ...payload}), keepalive:!payload.sharing,
+            body:JSON.stringify({token, ...payload}), keepalive:true,
             signal:controller.signal
           });
           if (!response.ok) throw Error('Unable to update Dispatch.');
@@ -781,12 +985,17 @@
     function stopDriverLocation(message = 'Live location is off.', preservePreference = false) {
       const session = driverLocationSession;
       driverLocationSession = null;
+      if (session?.watchId != null && navigator.geolocation) {
+        try { navigator.geolocation.clearWatch(session.watchId); } catch (_) {}
+      }
+      clearInterval(session?.heartbeat);
       clearTimeout(session?.timer);
+      releaseDriverWakeLock();
       const preference = locationPreference();
       const wasSharing = localStorage.getItem(preference) === 'yes';
-      if (!preservePreference) localStorage.removeItem(preference);
+      if (!preservePreference) localStorage.setItem(preference, 'no');
       const button = document.getElementById('driver-location-toggle');
-      button.textContent = preservePreference ? 'Turn off trip tracking' : 'Share live location';
+      button.textContent = preservePreference ? '📍 Trip tracking armed' : '📍 Share live location';
       button.setAttribute('aria-pressed', String(preservePreference));
       document.getElementById('driver-location-status').textContent = message;
       const token = session?.token || DriverApp.token;
@@ -796,82 +1005,117 @@
     }
 
     function updateTripLocation() {
-      if (localStorage.getItem(locationPreference()) !== 'yes') return;
+      const pref = localStorage.getItem(locationPreference());
+      if (pref === 'no') return;
       if (DriverApp.jobs.some(job => tripLocationStatuses.includes(job.status))) {
         startDriverLocation();
       } else if (driverLocationSession) {
-        stopDriverLocation('', true);
+        stopDriverLocation('Live GPS automatically starts when you swipe En route.', true);
       } else {
         const button = document.getElementById('driver-location-toggle');
-        button.textContent = 'Turn off trip tracking';
-        button.setAttribute('aria-pressed', 'true');
-        document.getElementById('driver-location-status').textContent = '';
+        button.textContent = pref === 'yes' ? '📍 Trip tracking armed' : '📍 Share live location';
+        button.setAttribute('aria-pressed', String(pref === 'yes'));
+        document.getElementById('driver-location-status').textContent = 'Live GPS records your route automatically every 15 seconds while on an active trip.';
       }
     }
 
     function toggleDriverLocation() {
-      if (localStorage.getItem(locationPreference()) === 'yes') return stopDriverLocation();
+      if (driverLocationSession || localStorage.getItem(locationPreference()) === 'yes') {
+        return stopDriverLocation('Live location is paused.');
+      }
       localStorage.setItem(locationPreference(), 'yes');
-      updateTripLocation();
+      if (DriverApp.jobs.some(job => tripLocationStatuses.includes(job.status))) {
+        startDriverLocation();
+      } else {
+        updateTripLocation();
+      }
     }
 
     function startDriverLocation() {
-      if (driverLocationSession || document.hidden) return;
+      if (driverLocationSession) return;
       const button = document.getElementById('driver-location-toggle');
       const status = document.getElementById('driver-location-status');
       if (!navigator.geolocation || !DriverApp.token || !DriverApp.chauffeur?.id) {
         status.textContent = 'Live location is unavailable on this device.';
         return;
       }
-      const session = {token:DriverApp.token, sampling:false};
+      const session = { token: DriverApp.token, sampling: false, lastSentAt: 0, watchId: null, heartbeat: null };
       driverLocationSession = session;
       localStorage.setItem(locationPreference(), 'yes');
-      button.textContent = 'Stop sharing location';
+      button.textContent = '🟢 Recording Live Route (Turn Off)';
       button.setAttribute('aria-pressed', 'true');
-      status.textContent = 'Getting your location…';
+      status.textContent = 'Acquiring GPS signal…';
+      acquireDriverWakeLock();
 
-      function nextSample() {
-        session.sampling = false;
-        if (driverLocationSession === session && !document.hidden) session.timer = setTimeout(session.sample, 4000);
-      }
-
-      session.sample = () => {
-        clearTimeout(session.timer);
-        if (driverLocationSession !== session || session.sampling || document.hidden) return;
-        session.sampling = true;
-        navigator.geolocation.getCurrentPosition(async ({coords}) => {
-          try {
-            if (driverLocationSession !== session || document.hidden) return;
-            await sendDriverLocation({
-              sharing:true, latitude:coords.latitude, longitude:coords.longitude, accuracy:coords.accuracy,
-              heading:coords.speed > 1 ? coords.heading : null
-            }, session.token);
-            if (driverLocationSession === session && !document.hidden) status.textContent = '';
-          } catch {
-            if (driverLocationSession === session && !document.hidden) status.textContent = 'Could not send your location. Retrying…';
-          } finally {
-            nextSample();
+      const pushCoords = async (coords, force = false) => {
+        if (driverLocationSession !== session) return;
+        const now = Date.now();
+        if (!force && now - session.lastSentAt < 10000) return;
+        session.lastSentAt = now;
+        try {
+          await sendDriverLocation({
+            sharing: true,
+            latitude: coords.latitude,
+            longitude: coords.longitude,
+            accuracy: coords.accuracy,
+            heading: coords.speed > 1 ? coords.heading : null
+          }, session.token);
+          if (driverLocationSession === session) {
+            const hhmmss = new Date().toTimeString().slice(0, 8);
+            status.textContent = `Live route GPS active · last fix ${hhmmss}`;
           }
-        }, error => {
-          if (driverLocationSession !== session) return;
-          if (error.code === 1 && !document.hidden) stopDriverLocation('Location permission was declined.');
-          else if (!document.hidden) status.textContent = 'Waiting for a GPS fix…';
-          nextSample();
-        }, {maximumAge:1000, timeout:12000, enableHighAccuracy:true});
+        } catch {
+          if (driverLocationSession === session) status.textContent = 'Could not send GPS fix. Retrying…';
+        }
       };
-      session.sample();
+
+      session.sample = (force = false) => {
+        if (driverLocationSession !== session || session.sampling) return;
+        session.sampling = true;
+        navigator.geolocation.getCurrentPosition(
+          ({ coords }) => {
+            session.sampling = false;
+            pushCoords(coords, force);
+          },
+          error => {
+            session.sampling = false;
+            if (driverLocationSession !== session) return;
+            if (error.code === 1) stopDriverLocation('Location permission was declined.');
+            else status.textContent = 'Waiting for GPS fix…';
+          },
+          { maximumAge: 5000, timeout: 12000, enableHighAccuracy: true }
+        );
+      };
+
+      try {
+        session.watchId = navigator.geolocation.watchPosition(
+          ({ coords }) => pushCoords(coords, false),
+          error => {
+            if (driverLocationSession === session && error.code === 1) {
+              stopDriverLocation('Location permission was declined.');
+            }
+          },
+          { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+        );
+      } catch (_) {}
+
+      // 15-second heartbeat guarantees continuous route points even if watchPosition throttles
+      session.heartbeat = setInterval(() => {
+        if (driverLocationSession === session && Date.now() - session.lastSentAt >= 14000) {
+          session.sample(true);
+        }
+      }, 15000);
+      session.sample(true);
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (!driverLocationSession) {
-        if (!document.hidden) updateTripLocation();
-        return;
-      }
-      if (document.hidden) {
-        clearTimeout(driverLocationSession.timer);
-        document.getElementById('driver-location-status').textContent = 'Sharing will resume when you return to the chauffeur app.';
-      } else {
-        driverLocationSession.sample();
+      if (!document.hidden) {
+        if (driverLocationSession) {
+          acquireDriverWakeLock();
+          driverLocationSession.sample(true);
+        } else {
+          updateTripLocation();
+        }
       }
     });
 
@@ -904,6 +1148,7 @@
         DriverApp.chauffeur = data.chauffeur;
         enableChauffeurPush(document.getElementById('chauffeur-phone-push'), true);
         DriverApp.jobs = data.jobs || [];
+        DriverApp.historyJobs = data.history_jobs || [];
         updateTripLocation();
         DriverApp.messages = data.messages || [];
         DriverApp.pendingAlerts = data.pending_alerts || [];
@@ -917,6 +1162,7 @@
 
         renderDriverProfile();
         renderDriverJobs();
+        renderDriverHistory();
         renderDriverChat();
       } catch (err) {}
     }
@@ -935,6 +1181,88 @@
       button.hidden = button.dataset.pushEnabled === 'true';
     }
 
+    const AMENDMENT_ALERT_ACTIONS = new Set([
+      'DISPATCH_AMENDED_BOOKING', 'CUSTOMER_AMENDED_BOOKING',
+      'CUSTOMER_AMENDMENT_APPROVED', 'AMENDMENT_REQUESTED_2H'
+    ]);
+
+    function cleanDriverAlertText(text) {
+      return String(text || '')
+        .replace(/\s*Added\s+\S+@\S+\s+as\s+Corporate\s+Account\s*\([^)]*\)\.?/gi, '')
+        .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '')
+        .replace(/\bcontact email,?\s*/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    }
+
+    function formatDriverAlertChange(alert) {
+      if (alert.action === 'CHAUFFEUR_ALLOCATED') return 'New booking allocated to you';
+      if (alert.action === 'CHAUFFEUR_REMOVED') return 'Booking removed from your schedule';
+      const cleaned = cleanDriverAlertText(alert.details);
+      if (alert.action === 'AMENDMENT_REQUESTED_2H') {
+        return cleaned ? `Requested change: ${cleaned}` : 'Customer requested a change (awaiting Dispatch)';
+      }
+      return cleaned || 'Journey details updated';
+    }
+
+    function showDriverAmendPopup(alert) {
+      const modal = document.getElementById('driver-amend-modal');
+      if (!modal || !alert) return;
+      const paxName = alert.customer_name || DriverApp.jobs.find(j => j.id === alert.booking_id)?.customer_name || '';
+      const changeText = formatDriverAlertChange(alert);
+      document.getElementById('dam-ref').textContent = alert.confirmation_code || '';
+      document.getElementById('dam-pax').textContent = paxName || 'Passenger';
+      document.getElementById('dam-change').textContent = changeText;
+      document.getElementById('dam-time').textContent = alert.pickup_datetime ? `Pickup: ${driverPickupTime(alert.pickup_datetime)}` : '';
+      const yesBtn = document.getElementById('dam-btn-yes');
+      const noBtn = document.getElementById('dam-btn-no');
+      yesBtn.onclick = () => respondToBookingAmendment(alert, 'CAN_MAKE_IT');
+      noBtn.onclick = () => respondToBookingAmendment(alert, 'CANNOT_MAKE_IT');
+      modal.style.display = 'flex';
+    }
+
+    function closeDriverAmendPopup() {
+      const modal = document.getElementById('driver-amend-modal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    async function respondToBookingAmendment(alert, decision) {
+      let note = '';
+      if (decision === 'CANNOT_MAKE_IT') {
+        const entered = prompt('Optional quick note for Dispatch (e.g. "I am 1 hour away from pickup"):');
+        if (entered === null) return;
+        note = entered.trim();
+      }
+      try {
+        const res = await fetch('/api/driver/respond-amendment', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            token: DriverApp.token,
+            alert_key: alert.key,
+            booking_id: alert.booking_id,
+            decision,
+            note
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw Error(data.error || 'Could not send response.');
+        closeDriverAmendPopup();
+        if (decision === 'CAN_MAKE_IT') {
+          showDriverToast('✅ Confirmed to Dispatch — you can make it on time.');
+          switchDriverScreen('jobs');
+          const card = document.getElementById('driver-job-' + alert.booking_id);
+          card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          showDriverToast('🚨 Dispatch alerted immediately — please call or message Dispatch.');
+          openDispatchMessages();
+        }
+        await loadDriverPortal(true);
+      } catch (err) {
+        showDriverToast(err.message || 'Could not send response.');
+      }
+    }
+
     function updateDriverAlarm() {
       const alerts = DriverApp.pendingAlerts;
       const banner = document.getElementById('driver-persistent-alert');
@@ -943,36 +1271,100 @@
       const hasBookingUpdates = alerts.some(alert => !alert.key.startsWith('message:'));
       banner.classList.toggle('driver-message-only', !hasBookingUpdates);
       document.getElementById('driver-persistent-heading').textContent =
-        hasBookingUpdates ? 'Attention required' : 'Dispatch messages';
+        hasBookingUpdates ? '⚠️ Booking Update — Attention Required' : '💬 New Message from Dispatch';
       const signature = JSON.stringify(alerts);
       if (links.dataset.alerts !== signature) {
         links.dataset.alerts = signature;
         const messages = alerts.filter(alert => alert.key.startsWith('message:'));
         const bookings = alerts.filter(alert => !alert.key.startsWith('message:'));
-        const addLink = (label, onOpen) => {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'nav-link driver-alert-link';
-          button.textContent = label;
-          button.onclick = onOpen;
-          links.append(button);
-        };
         links.replaceChildren();
-        if (messages.length) addLink('New message from Dispatch', openDispatchMessages);
+
+        if (messages.length) {
+          const card = document.createElement('div');
+          card.className = 'driver-alert-card msg-card';
+          card.innerHTML = `
+            <div class="driver-alert-body">You have ${messages.length} unread message${messages.length > 1 ? 's' : ''} from Dispatch Control.</div>
+            <button type="button" class="driver-btn-view">Open Messages ↗</button>
+          `;
+          card.querySelector('button').onclick = openDispatchMessages;
+          links.append(card);
+        }
+
+        let popupCandidate = null;
         for (const alert of bookings) {
-          const change = alert.action === 'AMENDMENT_REQUESTED_2H' ? 'Amendment awaiting Dispatch approval' :
-            alert.action === 'CHAUFFEUR_ALLOCATED' ? 'New booking' :
-            alert.action === 'CHAUFFEUR_REMOVED' ? 'Allocation removed' :
-            String(alert.details || '').startsWith('Updated ') && alert.details.length <= 100 ?
-              alert.details : 'Booking details changed';
-          addLink([alert.confirmation_code, change].filter(Boolean).join(' · '), () => {
-            switchDriverScreen('jobs');
-            const card = document.getElementById('driver-job-' + alert.booking_id);
-            if (!card && alert.action !== 'CHAUFFEUR_REMOVED') return;
-            card?.focus({preventScroll:true});
-            card?.scrollIntoView({block:'center'});
-            acknowledgeDriverAlerts([alert.key]);
-          });
+          const paxName = alert.customer_name || DriverApp.jobs.find(j => j.id === alert.booking_id)?.customer_name || '';
+          const changeText = formatDriverAlertChange(alert);
+          const isAmendment = AMENDMENT_ALERT_ACTIONS.has(alert.action);
+          const card = document.createElement('div');
+          card.className = 'driver-alert-card';
+
+          const top = document.createElement('div');
+          top.className = 'driver-alert-top';
+          if (alert.confirmation_code) {
+            const refSpan = document.createElement('span');
+            refSpan.className = 'driver-alert-ref';
+            refSpan.textContent = alert.confirmation_code;
+            top.append(refSpan);
+          }
+          if (paxName) {
+            const paxSpan = document.createElement('span');
+            paxSpan.className = 'driver-alert-pax';
+            paxSpan.textContent = paxName;
+            top.append(paxSpan);
+          }
+          card.append(top);
+
+          const body = document.createElement('div');
+          body.className = 'driver-alert-body';
+          body.textContent = changeText;
+          card.append(body);
+
+          if (isAmendment) {
+            if (!popupCandidate && !DriverApp.shownAmendPopupKeys.has(alert.key)) {
+              popupCandidate = alert;
+            }
+            const q = document.createElement('div');
+            q.className = 'driver-alert-question';
+            q.textContent = 'Can you make this updated journey on time?';
+            card.append(q);
+
+            const actWrap = document.createElement('div');
+            actWrap.className = 'driver-alert-actions';
+            const yesBtn = document.createElement('button');
+            yesBtn.type = 'button';
+            yesBtn.className = 'driver-btn-confirm';
+            yesBtn.textContent = '✓ Yes, I can make it on time';
+            yesBtn.onclick = () => respondToBookingAmendment(alert, 'CAN_MAKE_IT');
+
+            const noBtn = document.createElement('button');
+            noBtn.type = 'button';
+            noBtn.className = 'driver-btn-cannot';
+            noBtn.textContent = '⚠ Cannot make it — Contact Dispatch';
+            noBtn.onclick = () => respondToBookingAmendment(alert, 'CANNOT_MAKE_IT');
+
+            actWrap.append(yesBtn, noBtn);
+            card.append(actWrap);
+          } else {
+            const viewBtn = document.createElement('button');
+            viewBtn.type = 'button';
+            viewBtn.className = 'driver-btn-view';
+            viewBtn.textContent = alert.action === 'CHAUFFEUR_REMOVED' ? 'OK — Acknowledge' : 'View Job Details ↗';
+            viewBtn.onclick = () => {
+              switchDriverScreen('jobs');
+              const jobCard = document.getElementById('driver-job-' + alert.booking_id);
+              if (!jobCard && alert.action !== 'CHAUFFEUR_REMOVED') return;
+              jobCard?.focus({ preventScroll: true });
+              jobCard?.scrollIntoView({ block: 'center' });
+              acknowledgeDriverAlerts([alert.key]);
+            };
+            card.append(viewBtn);
+          }
+          links.append(card);
+        }
+
+        if (popupCandidate) {
+          DriverApp.shownAmendPopupKeys.add(popupCandidate.key);
+          showDriverAmendPopup(popupCandidate);
         }
       }
       const unreadMsgCount = alerts.filter(alert => alert.key.startsWith('message:')).length;
@@ -1155,6 +1547,69 @@
       }
     }
 
+    function renderDriverHistory() {
+      const list = document.getElementById('dp-history-list');
+      const countEl = document.getElementById('dp-history-count');
+      const btnCount = document.getElementById('dp-hist-btn-count');
+      const items = DriverApp.historyJobs || [];
+      if (countEl) countEl.textContent = items.length;
+      if (btnCount) btnCount.textContent = items.length;
+      if (!list) return;
+      if (items.length === 0) {
+        DriverApp.historyMarkup = '';
+        list.innerHTML = `
+          <div class="card" style="text-align:center;padding:28px 18px;color:var(--muted);">
+            <div style="font-size:30px;margin-bottom:8px;">📜</div>
+            <div style="color:#fff;font-weight:700;font-size:15px;margin-bottom:4px;">No Completed Jobs Yet</div>
+            <div style="font-size:12.5px;">Your completed journeys will be saved here automatically.</div>
+          </div>
+        `;
+        return;
+      }
+      const markup = items.map(b => `
+        <div class="job-card history-card">
+          <div class="job-top">
+            <div>
+              <time class="pickup-time">${esc(driverPickupTime(b.pickup_datetime))}</time>
+              <span class="ref-pill">${esc(b.confirmation_code)}</span>
+            </div>
+            <span class="status-pill completed-pill">COMPLETED</span>
+          </div>
+          <div>
+            <div style="font-size:17px;font-weight:700;color:#fff;">👤 ${esc(b.customer_name)}</div>
+            <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:4px;font-size:12.5px;color:var(--muted);">
+              <span>👥 ${b.passenger_count || 1} Pax • 🧳 ${b.luggage_count || 0} Bags</span>
+              ${b.service_type ? `<span>· ${esc(b.service_type)}</span>` : ''}
+            </div>
+          </div>
+          ${b.vehicle_model ? `<p class="job-vehicle" style="font-size:13px;color:var(--gold);">${esc(b.vehicle_model)} · ${esc(b.license_plate || '')}</p>` : ''}
+          <div class="route-box">
+            <div class="route-point">
+              <div class="route-head"><span style="color:#4ade80;">🟢 Collection Point</span></div>
+              <div style="font-size:13.5px;color:#fff;font-weight:500;">${esc(b.pickup_address)}</div>
+              ${b.flight_number ? `<div style="font-size:12px;color:#93c5fd;">✈️ Flight ${esc(b.flight_number)}</div>` : ''}
+            </div>
+            ${driverStops(b.stops).map((stop, idx) => `
+              <div class="route-point">
+                <div class="route-head"><span>Stop ${idx + 1}</span></div>
+                <div style="font-size:13px;color:#e2e8f0;">${esc(stop)}</div>
+              </div>`).join('')}
+            <div style="border-top:1px solid var(--border);"></div>
+            <div class="route-point">
+              <div class="route-head"><span style="color:#93c5fd;">🏁 Destination</span></div>
+              <div style="font-size:13.5px;color:#fff;font-weight:500;">${esc(b.dropoff_address)}</div>
+            </div>
+            ${b.special_requests ? `<div style="font-size:12px;color:#fde68a;">📝 Notes: ${esc(b.special_requests)}</div>` : ''}
+            ${Number(b.parking_fee || 0) > 0 ? `<div style="font-size:12px;color:#7dd3fc;">🅿️ Parking logged: £${Number(b.parking_fee).toFixed(2)}</div>` : ''}
+          </div>
+        </div>
+      `).join('');
+      if (markup !== DriverApp.historyMarkup) {
+        list.innerHTML = markup;
+        DriverApp.historyMarkup = markup;
+      }
+    }
+
     function driverPickupTime(value) {
       const match = String(value || '').match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2})/);
       if (!match) return value || '';
@@ -1280,6 +1735,13 @@
         const data = await res.json();
         if (data.success) {
           playDriverChime();
+          if (['EN_ROUTE_PICKUP', 'ARRIVED', 'ON_BOARD', 'NEXT_STOP', 'DROPPED_OFF'].includes(action)) {
+            if (localStorage.getItem(locationPreference()) !== 'no') {
+              localStorage.setItem(locationPreference(), 'yes');
+              startDriverLocation();
+              driverLocationSession?.sample?.(true);
+            }
+          }
           showDriverToast(data.confirmation_sent === false
             ? 'Booking accepted. Customer email could not be sent. Notify Dispatch.'
             : `Status sent to Dispatch: ${labelText}`);
@@ -1306,12 +1768,53 @@
         const isDriver = m.sender_role === 'DRIVER';
         return `
           <div class="msg-bubble ${isDriver ? 'msg-driver' : 'msg-dispatch'}">
-            <div>${esc(m.message)}</div>
+            <div class="msg-bubble-head">
+              <div>${esc(m.message)}</div>
+              <button type="button" class="msg-del-btn" title="Delete message" aria-label="Delete message" onclick="deleteDriverMessage(${Number(m.id)})">✕</button>
+            </div>
             <div class="msg-meta">${isDriver ? 'You' : '🛡️ Dispatch Control'} • ${esc((m.created_at || '').slice(11, 16))}</div>
           </div>
         `;
       }).join('');
       box.scrollTop = box.scrollHeight;
+    }
+
+    async function deleteDriverMessage(messageId) {
+      if (!messageId) return;
+      try {
+        const res = await fetch('/api/driver/messages/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: DriverApp.token, message_id: messageId })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw Error(data.error || 'Could not delete message.');
+        showDriverToast('🗑 Message deleted.');
+        loadDriverPortal(true);
+      } catch (err) {
+        showDriverToast(err.message || 'Could not delete message.');
+      }
+    }
+
+    async function clearAllDriverMessages() {
+      if (!DriverApp.messages.length) {
+        showDriverToast('No messages to clear.');
+        return;
+      }
+      if (!confirm('Delete all previous messages from your Driver App?')) return;
+      try {
+        const res = await fetch('/api/driver/messages/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: DriverApp.token, clear_all: true })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.success) throw Error(data.error || 'Could not clear messages.');
+        showDriverToast('🗑 Previous messages cleared.');
+        loadDriverPortal(true);
+      } catch (err) {
+        showDriverToast(err.message || 'Could not clear messages.');
+      }
     }
 
     async function sendQuickDriverMessage(text) {
@@ -1469,6 +1972,27 @@
       }
     }
   </script>
+  <!-- Booking Amendment Confirmation Popup Modal -->
+  <div id="driver-amend-modal" style="display:none;position:fixed;inset:0;z-index:2500;background:rgba(0,0,0,0.84);align-items:center;justify-content:center;padding:16px;">
+    <div style="background:#1d1212;border:2px solid #f87171;border-radius:16px;max-width:460px;width:100%;padding:20px;color:#edf0ea;box-shadow:0 24px 60px rgba(0,0,0,0.85);display:flex;flex-direction:column;gap:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+        <div style="font-size:18px;font-weight:800;color:#fecaca;">⚠️ Booking Update</div>
+        <button type="button" onclick="closeDriverAmendPopup()" style="background:none;border:none;color:#cbd5e1;font-size:20px;cursor:pointer;" aria-label="Close">✕</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span id="dam-ref" class="driver-alert-ref"></span>
+        <span id="dam-pax" class="driver-alert-pax"></span>
+      </div>
+      <div id="dam-time" style="font-size:14px;color:#cbd5e1;font-weight:600;"></div>
+      <div id="dam-change" style="background:rgba(12,17,15,0.85);border:1.5px solid rgba(251,191,36,0.55);border-radius:10px;padding:14px;font-size:17px;line-height:1.45;color:#fef3c7;font-weight:700;"></div>
+      <div style="font-size:14.5px;color:#e2e8f0;font-weight:600;">Are you able to make this updated journey on time?</div>
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <button type="button" id="dam-btn-yes" class="driver-btn-confirm" style="padding:14px;font-size:16px;">✓ Yes, I can make it on time</button>
+        <button type="button" id="dam-btn-no" class="driver-btn-cannot" style="padding:13px;font-size:15px;">⚠ Cannot make it — Contact Dispatch</button>
+        <a href="tel:+447886622082" style="text-align:center;color:var(--gold);font-size:14px;font-weight:700;text-decoration:none;padding:6px;">📞 Call Dispatch Control (+44 7886 622082)</a>
+      </div>
+    </div>
+  </div>
   <div id="driver-parking-modal" style="display:none;position:fixed;inset:0;z-index:2000;background:rgba(0,0,0,0.78);align-items:center;justify-content:center;padding:16px;">
     <div style="background:#141a17;border:1px solid rgba(201,184,148,0.45);border-radius:14px;max-width:440px;width:100%;max-height:90dvh;overflow-y:auto;padding:18px;color:#edf0ea;box-shadow:0 20px 50px rgba(0,0,0,0.7);">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">

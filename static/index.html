@@ -1200,12 +1200,48 @@
     </div>
   </div>
 
+  <!-- Partial / Custom Refund or Corporate Service Credit Modal -->
+  <div class="modal-backdrop" id="modal-refund-booking" style="display:none;">
+    <div class="modal-box" style="max-width: 540px; width: 95%;">
+      <div class="modal-head">
+        <h3 id="refund-modal-title">💸 Partial / Custom Refund &amp; Credit</h3>
+        <button type="button" class="modal-x" onclick="closeModal('modal-refund-booking')">Close</button>
+      </div>
+      <form class="modal-body" onsubmit="submitRefundBookingModal(event)" style="display:flex; flex-direction:column; gap:12px;">
+        <input type="hidden" id="refund-booking-id">
+        <div id="refund-booking-summary" style="padding:10px 12px; background:rgba(56,189,248,0.1); border:1px solid rgba(56,189,248,0.4); border-radius:8px; font-size:12.5px; color:#e0f2fe;"></div>
+        <div>
+          <div style="font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--gold-accent); font-weight:700; margin-bottom:6px;">Quick Percentage Presets</div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;" onclick="setRefundPercent(10)">10%</button>
+            <button type="button" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;" onclick="setRefundPercent(25)">25%</button>
+            <button type="button" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;" onclick="setRefundPercent(50)">50%</button>
+            <button type="button" class="btn btn-secondary" style="padding:6px 12px; font-size:12px;" onclick="setRefundPercent(100)">100% (Full)</button>
+          </div>
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="refund-custom-amount">Refund / Credit Amount (£ GBP)</label>
+          <input type="number" id="refund-custom-amount" min="0.01" step="0.01" required placeholder="e.g. 82.50" oninput="updateRefundPreview()">
+          <div id="refund-preview-hint" style="font-size:12px; color:#cbd5e1; margin-top:5px;"></div>
+        </div>
+        <div class="field" style="margin:0;">
+          <label for="refund-reason">Reason (shown on invoice credit line)</label>
+          <input type="text" id="refund-reason" maxlength="220" placeholder="e.g. Chauffeur delay / Service gesture">
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; margin-top:4px;">
+          <button type="button" class="btn btn-secondary" onclick="closeModal('modal-refund-booking')">Cancel</button>
+          <button type="submit" class="btn btn-gold" id="btn-confirm-refund">Issue Refund &amp; Update Invoice</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Toast Notification Container -->
   <div class="toast-stack" id="toast-stack"></div>
 
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
   <div id="email-undo-bar" hidden aria-live="polite" role="status"></div>
-  <script src="app.js?v=dispatch-20261203e"></script>
+  <script src="app.js?v=dispatch-20261206a"></script>
 </body>
 </html>

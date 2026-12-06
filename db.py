@@ -137,6 +137,8 @@ def init_db():
         FOREIGN KEY (chauffeur_id) REFERENCES chauffeurs(id)
     )
     """)
+    if "deleted_by_driver" not in {row["name"] for row in cursor.execute("PRAGMA table_info(driver_messages)")}:
+        cursor.execute("ALTER TABLE driver_messages ADD COLUMN deleted_by_driver INTEGER NOT NULL DEFAULT 0")
 
     # Bookings Table (Currency: GBP £)
     cursor.execute("""
@@ -217,7 +219,9 @@ def init_db():
         ("stops", "TEXT NOT NULL DEFAULT '[]'"),
         ("send_booking_confirmation", "INTEGER NOT NULL DEFAULT 1"),
         ("send_arrival_notification", "INTEGER NOT NULL DEFAULT 1"),
-        ("pending_extra_charge", "TEXT")
+        ("pending_extra_charge", "TEXT"),
+        ("refund_amount", "REAL NOT NULL DEFAULT 0.0"),
+        ("refund_reason", "TEXT")
     ]
     for col_name, col_def in cols_to_add:
         if col_name not in existing_cols:
