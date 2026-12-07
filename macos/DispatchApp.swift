@@ -1,25 +1,35 @@
 import AppKit
+import Security
 import WebKit
 import UserNotifications
 
-final class DispatchApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate, UNUserNotificationCenterDelegate {
+final class DispatchApp: NSObject, NSApplicationDelegate, NSToolbarDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate, UNUserNotificationCenterDelegate {
     private let dispatchURL = URL(string: "https://dispatch.gachauffeurs.co.uk/")!
+    private let invoicesURL = URL(string: "https://dispatch.gachauffeurs.co.uk/invoices.html")!
+    private let keychainService = "uk.co.gachauffeurs.dispatch.login"
     private let gpsLogFolderName = "GA Chauffeur services jobs GPS tracking log"
     private var window: NSWindow?
     private var webView: WKWebView?
     private var pendingDownloadTargets: [ObjectIdentifier: (folder: String?, filename: String?)] = [:]
     private var savedDownloadURLs: [ObjectIdentifier: URL] = [:]
 
+    private let tbBack = NSToolbarItem.Identifier("ga.nav.back")
+    private let tbDispatch = NSToolbarItem.Identifier("ga.nav.dispatch")
+    private let tbInvoices = NSToolbarItem.Identifier("ga.nav.invoices")
+    private let tbReload = NSToolbarItem.Identifier("ga.nav.reload")
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.userContentController.add(self, name: "dispatchAlerts")
         configuration.userContentController.add(self, name: "dispatchDownloads")
+        configuration.userContentController.add(self, name: "dispatchKeychain")
         UNUserNotificationCenter.current().delegate = self
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
         self.webView = webView
 
         let window = NSWindow(
@@ -31,6 +41,10 @@ final class DispatchApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.title = "GA Dispatch"
         window.minSize = NSSize(width: 520, height: 420)
         window.contentView = webView
+        let toolbar = NSToolbar(identifier: "GADispatchToolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        window.toolbar = toolbar
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.window = window
@@ -44,10 +58,26 @@ final class DispatchApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let openGpsFolderItem = appMenu.addItem(withTitle: "Open GPS Tracking Log Folder",
             action: #selector(openGpsTrackingFolder), keyEquivalent: "g")
         openGpsFolderItem.target = self
+        let clearSavedLoginItem = appMenu.addItem(withTitle: "Clear Saved Mac Login",
+            action: #selector(clearSavedKeychainLogin), keyEquivalent: "")
+        clearSavedLoginItem.target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit GA Dispatch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
+
+        let navItem = NSMenuItem()
+        let navMenu = NSMenu(title: "Navigate")
+        let backItem = navMenu.addItem(withTitle: "Back", action: #selector(goBack), keyEquivalent: "[")
+        backItem.target = self
+        let goDispatchItem = navMenu.addItem(withTitle: "Go to Dispatch", action: #selector(goDispatch), keyEquivalent: "1")
+        goDispatchItem.target = self
+        let goInvoicesItem = navMenu.addItem(withTitle: "Go to Invoices", action: #selector(goInvoices), keyEquivalent: "2")
+        goInvoicesItem.target = self
+        let reloadItem = navMenu.addItem(withTitle: "Reload", action: #selector(reloadPage), keyEquivalent: "r")
+        reloadItem.target = self
+        navItem.submenu = navMenu
+        mainMenu.addItem(navItem)
 
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "Edit")
@@ -75,6 +105,99 @@ final class DispatchApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc private func openGpsTrackingFolder() {
         let dir = ensureDownloadDirectory(subfolder: gpsLogFolderName)
         NSWorkspace.shared.open(dir)
+    }
+
+    @objc private func goBack() {
+        if let wv = webView, wv.canGoBack {
+            wv.goBack()
+        } else {
+            webView?.load(URLRequest(url: dispatchURL))
+        }
+    }
+
+    @objc private func goDispatch() {
+        webView?.load(URLRequest(url: dispatchURL))
+    }
+
+    @objc private func goInvoices() {
+        webView?.load(URLRequest(url: invoicesURL))
+    }
+
+    @objc private func reloadPage() {
+        webView?.reload()
+    }
+
+    @objc private func clearSavedKeychainLogin() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    private func saveKeychainCredentials(username: String, password: String) {
+        clearSavedKeychainLogin()
+        guard let data = password.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: username,
+            kSecValueData as String: data
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    private func loadKeychainCredentials() -> (username: String, password: String)? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let dict = item as? [String: Any],
+              let account = dict[kSecAttrAccount as String] as? String,
+              let data = dict[kSecValueData as String] as? Data,
+              let password = String(data: data, encoding: .utf8) else { return nil }
+        return (account, password)
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [tbBack, tbDispatch, tbInvoices, .flexibleSpace, tbReload]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [tbBack, tbDispatch, tbInvoices, .flexibleSpace, tbReload]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        let btn = NSButton(title: "", target: self, action: nil)
+        btn.bezelStyle = .texturedRounded
+        switch itemIdentifier {
+        case tbBack:
+            item.label = "Back"
+            btn.title = "← Back"
+            btn.action = #selector(goBack)
+        case tbDispatch:
+            item.label = "Dispatch"
+            btn.title = "Dispatch"
+            btn.action = #selector(goDispatch)
+        case tbInvoices:
+            item.label = "Invoices"
+            btn.title = "Invoices"
+            btn.action = #selector(goInvoices)
+        case tbReload:
+            item.label = "Reload"
+            btn.title = "↻ Reload"
+            btn.action = #selector(reloadPage)
+        default:
+            return nil
+        }
+        item.view = btn
+        return item
     }
 
     private func ensureDownloadDirectory(subfolder: String?) -> URL {
@@ -136,6 +259,26 @@ final class DispatchApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let origin = message.frameInfo.securityOrigin
         guard message.frameInfo.isMainFrame,
               origin.protocol == "https", origin.host == dispatchURL.host else { return }
+
+        if message.name == "dispatchKeychain" {
+            guard let body = message.body as? [String: Any],
+                  let action = body["action"] as? String else { return }
+            if action == "save",
+               let user = body["username"] as? String, !user.isEmpty,
+               let pass = body["password"] as? String, !pass.isEmpty {
+                saveKeychainCredentials(username: user, password: pass)
+            } else if action == "clear" {
+                clearSavedKeychainLogin()
+            } else if action == "load", let creds = loadKeychainCredentials() {
+                if let payloadData = try? JSONSerialization.data(withJSONObject: ["username": creds.username, "password": creds.password]),
+                   let jsonStr = String(data: payloadData, encoding: .utf8) {
+                    DispatchQueue.main.async {
+                        self.webView?.evaluateJavaScript("window.onMacKeychainCredentials && window.onMacKeychainCredentials(\(jsonStr))", completionHandler: nil)
+                    }
+                }
+            }
+            return
+        }
 
         if message.name == "dispatchDownloads" {
             guard let body = message.body as? [String: Any],

@@ -76,7 +76,7 @@ def migrate_legacy_payments(conn):
 PAYMENT_FIELDS = (
     "account_name", "sort_code", "account_number", "bic", "iban", "vat_number", "card_link",
     "secondary_label", "secondary_account_name", "secondary_sort_code", "secondary_account_number",
-    "secondary_bic", "secondary_iban", "secondary_card_link",
+    "secondary_bic", "secondary_iban", "secondary_card_link", "email_signature",
 )
 
 
@@ -108,7 +108,10 @@ def preferences(conn):
 
 
 def save_preferences(conn, payload):
-    entries = {key: clean(payload.get(key), key.replace("_", " "), 250) for key in PAYMENT_FIELDS}
+    entries = {
+        key: clean(payload.get(key), key.replace("_", " "), 1000 if key == "email_signature" else 250)
+        for key in PAYMENT_FIELDS
+    }
     for link_key in ("card_link", "secondary_card_link"):
         if entries[link_key]:
             url = urlsplit(entries[link_key])
@@ -171,6 +174,20 @@ def record_payment(conn, invoice_id, kind, amount, memo="", external_ref=None):
     conn.execute("""INSERT INTO invoice_payments(invoice_id,kind,amount_pence,noted_on,memo,external_ref)
                     VALUES (?,?,?,?,?,?)""", (invoice_id, kind, amount, today().isoformat(), clean(memo, "reference", 250), external_ref))
     conn.execute("UPDATE invoices SET paid=? WHERE id=?", (int(amount == invoice["balance_pence"]), invoice_id))
+
+
+def mark_paid_full(conn, invoice_id, memo="Paid in full"):
+    row = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+    if not row:
+        raise ValueError("Invoice not found.")
+    if row["archived_at"]:
+        raise ValueError("Restore the deleted invoice before marking it paid.")
+    invoice = annotate(conn, row)
+    if invoice["balance_pence"] <= 0:
+        conn.execute("UPDATE invoices SET paid=1 WHERE id=?", (invoice_id,))
+        return 0
+    record_payment(conn, invoice_id, "payment", invoice["balance_pence"], memo or "Paid in full")
+    return invoice["balance_pence"]
 
 
 def import_clients(conn, data):
@@ -332,8 +349,17 @@ def invoice_dates(invoice):
 
 def public_comments(invoice):
     internal = re.compile(r"^Corrected billing recipient for GA-[A-Z0-9]+\. Original invoice GA-INV-\d+\.$")
-    return "\n".join(line for line in invoice["comments"].splitlines()
-                     if line != REVIEW_COMMENT and not internal.fullmatch(line)).strip()
+    blocked_internal = {
+        REVIEW_COMMENT.casefold(),
+        "extra stop charge awaiting dispatch approval.",
+        "extra stop charge waiting dispatch approval.",
+        "extra stop charge awaiting dispatch approval",
+        "extra stop charge waiting dispatch approval",
+    }
+    return "\n".join(
+        line for line in str(invoice.get("comments") or "").splitlines()
+        if line.strip().casefold() not in blocked_internal and not internal.fullmatch(line.strip())
+    ).strip()
 
 
 def brief_location(address):
@@ -357,9 +383,17 @@ def journey_description(booking):
     if stops:
         route += " via " + ", ".join(stops)
     service = booking["service_type"]
-    label = ("Transfer" if "transfer" in service.casefold() or "airport" in service.casefold()
-             else "Hourly chauffeur service" if "hours" in service.casefold() or "hourly" in service.casefold()
-             else service)
+    hours_val = float(booking.get("hours_booked") or 0)
+    if "transfer" in service.casefold() or "airport" in service.casefold():
+        label = "Transfer"
+    elif "hours" in service.casefold() or "hourly" in service.casefold():
+        if hours_val > 0:
+            hrs_txt = str(int(hours_val)) if float(hours_val).is_integer() else f"{hours_val:.1f}"
+            label = f"Hourly chauffeur service ({hrs_txt} {'hr' if hrs_txt == '1' else 'hrs'})"
+        else:
+            label = "Hourly chauffeur service"
+    else:
+        label = service
     return " · ".join(filter(None, [when, booking.get("customer_name"), label])) + "\n" + route
 
 
@@ -533,6 +567,37 @@ def apply_booking_refund(conn, booking, refund_pence, reason="", stripe_refund_i
     return invoice_id
 
 
+def sync_booking_invoice(conn, booking, *, create_if_missing=False):
+    """Refresh an open unsent invoice (individual or corporate) when booking charges change (hours, parking, congestion)."""
+    bid = booking["id"]
+    grouped = conn.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (bid,)).fetchone()
+    if grouped:
+        refresh_corporate_invoice(conn, grouped["invoice_id"])
+        return grouped["invoice_id"]
+    existing = conn.execute("SELECT * FROM invoices WHERE booking_id=? AND archived_at IS NULL", (bid,)).fetchone()
+    if existing:
+        if existing["delivery"] in ("draft", "review", "queued", "failed") and not existing["manually_edited"]:
+            items = booking_invoice_items(booking)
+            subtotal = sum(row["amount_pence"] for row in items)
+            vat = pence(booking.get("vat_amount") or 0)
+            total = subtotal + vat
+            vat_percent = "20" if vat and vat == rounded(Decimal(subtotal) * Decimal("20") / Decimal("100")) else ""
+            published_total = pence(booking.get("total_fare") or 0)
+            needs_review = (not total or bool(published_total and published_total != total))
+            current = annotate(conn, existing)
+            if total >= current["paid_pence"] + current["deducted_pence"] and not existing["checkout_session"]:
+                conn.execute(
+                    """UPDATE invoices SET items=?, vat_percent=?, vat_pence=?, subtotal_pence=?, total_pence=?, delivery=?
+                       WHERE id=?""",
+                    (json.dumps(items), vat_percent, vat, subtotal, total, "review" if needs_review else "draft", existing["id"]),
+                )
+        return existing["id"]
+    if create_if_missing:
+        inv_id, _ = from_booking(conn, booking, completed=(booking.get("status") == "COMPLETED"))
+        return inv_id
+    return None
+
+
 def from_booking(conn, booking, *, completed=False, corporate_name=""):
     grouped = conn.execute("SELECT invoice_id FROM corporate_invoice_bookings WHERE booking_id=?", (booking["id"],)).fetchone()
     if grouped:
@@ -619,7 +684,7 @@ def from_booking(conn, booking, *, completed=False, corporate_name=""):
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (booking["id"], client["id"], client["name"], invoice_email, client["address"], issued.isoformat(),
          (issued + timedelta(days=7)).isoformat(), json.dumps(items),
-         REVIEW_COMMENT if needs_review else "", 0,
+         "", 0,
          vat_percent, vat, subtotal, total, "review" if needs_review else "draft", 0)).lastrowid
     captured = pence(booking.get("captured_booking_amount", booking.get("total_fare")) or 0)
     if paid and 0 < captured <= total:
@@ -662,7 +727,14 @@ def markup(invoice, *, printable=False, payment_details=None, card_link=""):
     banner = "<p><strong>Paid</strong></p>" if invoice["paid"] else ""
     dates = "<br>".join(escape(line) for line in invoice_dates(invoice))
     comments = escape(public_comments(invoice)).replace("\n", "<br>")
-    print_button = '<button onclick="window.print()">Print or save PDF</button>' if printable else ""
+    print_bar = (
+        '<div class="no-print" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px;padding:10px 14px;background:#f4f5f0;border:1px solid #d7ddd5;border-radius:10px;">'
+        '<a href="/invoices.html" style="text-decoration:none;background:#18231d;color:#fff;padding:8px 14px;border-radius:8px;font-weight:600;">← Back to Invoices</a>'
+        '<a href="/" style="text-decoration:none;background:#fff;color:#18231d;border:1px solid #18231d;padding:8px 14px;border-radius:8px;font-weight:600;">← Back to Dispatch</a>'
+        '<button onclick="window.print()" style="margin-left:auto;background:#366052;color:#fff;border:0;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer;">Print or Save PDF</button>'
+        '</div>'
+    ) if printable else ""
+    print_button = '<button class="no-print" onclick="window.print()" style="margin-top:12px;background:#18231d;color:#fff;border:0;padding:10px 16px;border-radius:8px;font-weight:600;cursor:pointer;">Print or Save PDF</button>' if printable else ""
     address = escape(invoice["client_address"]).replace("\n", "<br>")
     payment_details = profile_settings(payment_details, invoice.get("payment_profile") or "primary")
     registration = escape(payment_details.get("vat_number") or os.environ.get("GA_VAT_REGISTRATION", "").strip())
@@ -679,10 +751,11 @@ def markup(invoice, *, printable=False, payment_details=None, card_link=""):
     vat_number = f"<br>VAT registration {registration}" if invoice["vat_pence"] and registration else ""
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Invoice {code}</title><style>
-@media print {{ button {{display:none}} body {{margin:0}} }}
+@media print {{ button, .no-print {{display:none !important}} body {{margin:0}} }}
 td,th {{padding:9px 6px;text-align:right;border-bottom:1px solid #e2e7e2}} td:first-child, th:first-child {{text-align:left}}
 </style></head><body style="font:15px Arial,sans-serif;color:#18231d;background:#fff">
 <main style="max-width:680px;margin:24px auto;padding:0 16px">
+{print_bar}
 <div style="background:#18231d;padding:20px;color:#fff;border-radius:10px">
 <img src="https://gachauffeurs.co.uk/assets/ga-logo.png" width="200" alt="GA Chauffeur Services">
 <h1 style="font:36px Georgia;margin:15px 0 4px">Invoice</h1><p style="color:#e1c991;margin:0">{code}</p></div>
@@ -696,7 +769,18 @@ td,th {{padding:9px 6px;text-align:right;border-bottom:1px solid #e2e7e2}} td:fi
 <p>{comments}</p>{bank_section}{payment_link}{print_button}</main></body></html>"""
 
 
-def deliver(connection, invoice_id, sender, pdf_builder=None, card_url=None, *, resend=False):
+def format_email_message(client_name, custom_body="", default_signature=""):
+    plain = str(custom_body or "").strip()
+    if not plain:
+        name = (client_name or "Customer").strip()
+        sig = str(default_signature or "").strip() or "Best regards,\nGA Chauffeur Services"
+        plain = f"Dear {name},\n\nPlease find attached your invoice for chauffeur services.\n\n{sig}"
+    paragraphs = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", plain) if p.strip()]
+    html_body = "".join("<p>" + escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
+    return html_body, plain
+
+
+def deliver(connection, invoice_id, sender, pdf_builder=None, card_url=None, *, resend=False, custom_subject="", custom_body=""):
     with connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM invoices WHERE id=?", (invoice_id,)).fetchone()
@@ -721,19 +805,17 @@ def deliver(connection, invoice_id, sender, pdf_builder=None, card_url=None, *, 
         link = effective_settings.get("card_link") or (card_url(invoice) if card_url else "")
         try:
             attachment = (code + ".pdf", pdf_builder(invoice, settings, link)) if pdf_builder else None
-            name = invoice["client_name"] or "Customer"
-            body = (f"<p>Dear {escape(name)},</p><p>Please find attached your invoice for chauffeur services.</p>"
-                    "<p>Best regards,<br>GA Chauffeur Services</p>")
-            plain = f"Dear {name},\n\nPlease find attached your invoice for chauffeur services.\n\nBest regards,\nGA Chauffeur Services"
+            body, plain = format_email_message(invoice["client_name"], custom_body, settings.get("email_signature", ""))
+            subject = clean(custom_subject, "email subject", 200) if custom_subject else f"GA Chauffeurs invoice {code}"
         except Exception:
             return False, "The invoice PDF could not be prepared."
         conn.execute("UPDATE invoices SET delivery='sending' WHERE id=?", (invoice_id,))
     try:
         if attachment:
-            sent, error = sender(invoice["client_email"], f"GA Chauffeurs invoice {code}", body, plain,
+            sent, error = sender(invoice["client_email"], subject, body, plain,
                                  pdf_attachment=attachment)
         else:
-            sent, error = sender(invoice["client_email"], f"GA Chauffeurs invoice {code}", body, plain)
+            sent, error = sender(invoice["client_email"], subject, body, plain)
     except Exception:
         # A transport exception can occur after acceptance. Keep the claim so a retry cannot send twice.
         return False, "Delivery could not be confirmed. Check the mail provider before retrying."
@@ -748,7 +830,7 @@ def deliver(connection, invoice_id, sender, pdf_builder=None, card_url=None, *, 
                     invoice_id,
                     row["booking_id"],
                     invoice["client_email"],
-                    f"GA Chauffeurs invoice {code}" + (" (Resent)" if resend else ""),
+                    subject + (" (Resent)" if resend and "(Resent)" not in subject else ""),
                     "DELIVERED" if sent else "FAILED",
                     str(error or ("Delivered" if sent else "Delivery failed"))[:300],
                     datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S"),

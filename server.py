@@ -1072,7 +1072,7 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
     </div>
     <span class="eyebrow">Private Operations</span>
     <h1>Dispatch Console</h1>
-    <p class="subtitle">Sign in with your password and authenticator code. Remembered sessions stay on this network for up to 30 days.</p>
+    <p class="subtitle">Sign in with your password and authenticator code. Remembered sessions stay signed in across mobile &amp; Wi-Fi networks for up to 90 days.</p>
 
     <div id="login-error" class="error-msg">The username, password or authenticator code was not accepted. Please try again.</div>
 
@@ -1087,7 +1087,7 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
       </div>
       <label class="remember-row">
         <input type="checkbox" id="remember-me" name="remember" value="1" checked>
-        <span>Remember this device on this network</span>
+        <span>Keep me signed in on this device (save login in Mac Keychain)</span>
       </label>
       <label for="otp">Authenticator code</label><input type="text" id="otp" name="otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required><button type="submit" class="btn-submit" id="btn-login">Sign in</button>
     </form>
@@ -1099,6 +1099,35 @@ LOGIN_PAGE_HTML = """<!DOCTYPE html>
 <script>
 try { ['ga_dispatch_saved_pass', 'ga_dispatch_saved_token', 'ga_dispatch_saved_user'].forEach(k => localStorage.removeItem(k)); } catch (_) {}
 if (new URLSearchParams(location.search).has('error')) document.getElementById('login-error').style.display = 'block';
+(function() {
+  var kc = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.dispatchKeychain;
+  if (!kc) return;
+  window.onMacKeychainCredentials = function(creds) {
+    if (!creds) return;
+    var u = document.getElementById('username');
+    var p = document.getElementById('password');
+    if (u && !u.value && creds.username) u.value = creds.username;
+    if (p && !p.value && creds.password) p.value = creds.password;
+    var otp = document.getElementById('otp');
+    if (otp && u && u.value && p && p.value) otp.focus();
+  };
+  try { kc.postMessage({ action: 'load' }); } catch (_) {}
+  var lf = document.getElementById('login-form');
+  if (lf) {
+    lf.addEventListener('submit', function() {
+      var rem = document.getElementById('remember-me');
+      var u = document.getElementById('username');
+      var p = document.getElementById('password');
+      try {
+        if (rem && rem.checked && u && p && u.value && p.value) {
+          kc.postMessage({ action: 'save', username: u.value.trim(), password: p.value });
+        } else if (rem && !rem.checked) {
+          kc.postMessage({ action: 'clear' });
+        }
+      } catch (_) {}
+    });
+  }
+})();
 </script>
 </body>
 </html>
@@ -1317,6 +1346,165 @@ def is_congestion_charge_zone(address=""):
         "cannon street", "blackfriars", "embankment", "temple", "pimlico"
     ]
     return any(kw in text for kw in cc_keywords)
+
+
+def is_congestion_charge_coords(lat, lng):
+    """Return True if GPS coordinates fall within Central London TfL Congestion Charge zone."""
+    try:
+        la, ln = float(lat), float(lng)
+    except (TypeError, ValueError):
+        return False
+    return 51.490 <= la <= 51.531 and -0.160 <= ln <= -0.072
+
+
+def _parse_dispatch_timestamp(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+        try:
+            return datetime.strptime(text[:19], fmt)
+        except ValueError:
+            continue
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
+def apply_dropoff_driving_hours_and_congestion(conn, booking, chauffeur_id, now_str, act_lat=None, act_lng=None):
+    """Record actual driving hours on drop-off/completion, detect London Congestion Charge,
+    preserve parking & other surcharges, and update the linked invoice automatically."""
+    booking_id = booking["id"]
+    cur = conn.cursor()
+    # Avoid running twice if DROPPED_OFF already recorded final hours and COMPLETED follows immediately
+    already = cur.execute(
+        "SELECT 1 FROM action_logs WHERE booking_id = ? AND action = 'DROPPED_OFF_BILLING' LIMIT 1",
+        (booking_id,),
+    ).fetchone()
+    if already and float(booking.get("fare_amount") or 0) > 0:
+        dispatch_invoices.sync_booking_invoice(conn, booking, create_if_missing=True)
+        return booking, None
+
+    service_type = str(booking.get("service_type") or "")
+    is_open_hours = service_type == "Open hours chauffeur service"
+    is_hourly = is_open_hours or ("hourly" in service_type.lower()) or int(booking.get("hours_booked") or 0) > 0
+
+    # 1. Measure actual driving duration from ON_BOARD (fallback ARRIVED / pickup_datetime) -> now_str
+    start_row = cur.execute(
+        """SELECT timestamp FROM action_logs
+           WHERE booking_id = ? AND action IN ('ON_BOARD', 'ARRIVED')
+           ORDER BY CASE WHEN action='ON_BOARD' THEN 0 ELSE 1 END, id ASC LIMIT 1""",
+        (booking_id,),
+    ).fetchone()
+    start_dt = _parse_dispatch_timestamp(start_row["timestamp"]) if start_row else None
+    if start_dt is None:
+        start_dt = _parse_dispatch_timestamp(booking.get("pickup_datetime"))
+    end_dt = _parse_dispatch_timestamp(now_str) or datetime.now()
+    elapsed_mins = max(0.0, (end_dt - start_dt).total_seconds() / 60.0) if start_dt else 0.0
+
+    # 2. Detect Congestion Charge (£18.00) from addresses, stops, drop-off GPS, or trip GPS breadcrumbs
+    existing_cong = round(float(booking.get("congestion_charge") or 0.0), 2)
+    congestion_detected = existing_cong > 0
+    if not congestion_detected:
+        addr_candidates = [booking.get("pickup_address"), booking.get("dropoff_address")] + list(journey_stops.load(booking.get("stops")))
+        if any(is_congestion_charge_zone(a) for a in addr_candidates if a):
+            congestion_detected = True
+    if not congestion_detected and act_lat is not None and act_lng is not None:
+        if is_congestion_charge_coords(act_lat, act_lng):
+            congestion_detected = True
+    if not congestion_detected:
+        for pt in (
+            (booking.get("pickup_lat"), booking.get("pickup_lng")),
+            (booking.get("dropoff_lat"), booking.get("dropoff_lng")),
+        ):
+            if pt[0] is not None and pt[1] is not None and is_congestion_charge_coords(pt[0], pt[1]):
+                congestion_detected = True
+                break
+    if not congestion_detected:
+        try:
+            crumbs = cur.execute(
+                "SELECT latitude, longitude FROM job_gps_breadcrumbs WHERE booking_id = ?",
+                (booking_id,),
+            ).fetchall()
+            if any(is_congestion_charge_coords(c["latitude"], c["longitude"]) for c in crumbs):
+                congestion_detected = True
+        except Exception:
+            pass
+    new_cong = existing_cong if existing_cong > 0 else (18.0 if congestion_detected else 0.0)
+
+    # 3. Compute billable hours & fare for open-hours / hourly bookings (preserving parking & extras)
+    cfg = VEHICLE_CONFIGS.get(normalize_vehicle_tier(booking.get("vehicle_class")), VEHICLE_CONFIGS["mercedes_s_class"])
+    booked_hours = int(booking.get("hours_booked") or 0)
+    old_fare = round(float(booking.get("fare_amount") or 0.0), 2)
+    new_hours = booked_hours
+    new_fare = old_fare
+
+    if is_hourly:
+        raw_billed = max(1, math.ceil(max(0.0, elapsed_mins - 5.0) / 60.0)) if elapsed_mins > 0 else max(cfg["min_hours"], booked_hours or cfg["min_hours"])
+        if is_open_hours:
+            new_hours = max(cfg["min_hours"], raw_billed) if elapsed_mins >= 180 else raw_billed
+        else:
+            new_hours = max(booked_hours or cfg["min_hours"], raw_billed)
+        if new_hours == 10:
+            calc_fare = float(cfg["ten_hour_rate"])
+        elif new_hours == 12:
+            calc_fare = float(cfg["twelve_hour_rate"])
+        else:
+            calc_fare = round(new_hours * float(cfg["hourly_rate"]), 2)
+        if is_open_hours or calc_fare > old_fare or old_fare == 0:
+            new_fare = round(calc_fare, 2)
+
+    parking_fee = round(float(booking.get("parking_fee") or 0.0), 2)
+    dropoff_fee = round(float(booking.get("dropoff_fee") or 0.0), 2)
+    waiting_fee = round(float(booking.get("waiting_fee") or 0.0), 2)
+    extra_stops_fee = round(float(booking.get("extra_stops_fee") or 0.0), 2)
+
+    # Respect existing VAT choice (Open Hours starts at £0/£0 VAT -> apply standard 20% VAT unless an existing invoice explicitly set 0%)
+    existing_inv = cur.execute(
+        "SELECT vat_percent, vat_pence FROM invoices WHERE booking_id=? AND archived_at IS NULL",
+        (booking_id,),
+    ).fetchone()
+    if existing_inv and str(existing_inv["vat_percent"] or "").strip() in ("0", "0.0", "0.00") and int(existing_inv["vat_pence"] or 0) == 0:
+        include_vat = False
+    else:
+        include_vat = bool(float(booking.get("vat_amount") or 0.0) > 0 or (is_open_hours and old_fare == 0))
+
+    changed = (new_hours != booked_hours) or (new_fare != old_fare) or (new_cong != existing_cong)
+    if not changed:
+        dispatch_invoices.sync_booking_invoice(conn, booking, create_if_missing=True)
+        return booking, None
+
+    taxable = round(new_fare + parking_fee + dropoff_fee + waiting_fee + extra_stops_fee, 2)
+    new_vat = round(taxable * 0.20, 2) if include_vat else 0.0
+    new_total = round(taxable + new_vat + new_cong, 2)
+
+    cur.execute(
+        """UPDATE bookings
+           SET hours_booked = ?, fare_amount = ?, congestion_charge = ?, vat_amount = ?, total_fare = ?, updated_at = ?
+           WHERE id = ?""",
+        (new_hours, new_fare, new_cong, new_vat, new_total, now_str, booking_id),
+    )
+    updated_booking = dict(cur.execute("SELECT * FROM bookings WHERE id = ?", (booking_id,)).fetchone())
+    hrs_h, hrs_m = divmod(int(round(elapsed_mins)), 60)
+    dur_str = f"{hrs_h}h {hrs_m:02d}m" if elapsed_mins > 0 else f"{new_hours} hrs"
+    summary_parts = []
+    if is_hourly:
+        summary_parts.append(f"Driving time {dur_str} ({new_hours} hrs billed = £{new_fare:.2f})")
+    if new_cong > 0:
+        summary_parts.append(f"Congestion charge £{new_cong:.2f}")
+    if parking_fee > 0:
+        summary_parts.append(f"Parking £{parking_fee:.2f} preserved")
+    summary_parts.append(f"Updated total £{new_total:.2f}")
+    summary = " · ".join(summary_parts) + ". Invoice synced automatically."
+    cur.execute(
+        """INSERT INTO action_logs (booking_id, chauffeur_id, action, actor, details, timestamp)
+           VALUES (?, ?, 'DROPPED_OFF_BILLING', 'Dispatch Pricing Engine', ?, ?)""",
+        (booking_id, chauffeur_id, summary, now_str),
+    )
+    dispatch_invoices.sync_booking_invoice(conn, updated_booking, create_if_missing=True)
+    return updated_booking, summary
 
 def is_airport_arrival_journey(pickup="", service_type=None):
     """
@@ -2964,13 +3152,15 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.send_header("Strict-Transport-Security", "max-age=31536000")
         frame_hosts = "'self' https://gachauffeurs.co.uk https://www.gachauffeurs.co.uk https://dispatch.gachauffeurs.co.uk"
-        self.send_header("Content-Security-Policy", "object-src 'none'; base-uri 'self'; frame-ancestors " + frame_hosts)
+        raw_path = (self.path or "")
+        path_only = raw_path.split("?")[0].lower()
+        # Allow inline PDF rendering in Safari / macOS WKWebView iframes on invoice views
+        allow_pdf_embed = path_only == "/invoices.html" or path_only.startswith("/api/dispatch/invoices/")
+        obj_src = "'self'" if allow_pdf_embed else "'none'"
+        self.send_header("Content-Security-Policy", f"object-src {obj_src}; base-uri 'self'; frame-ancestors {frame_hosts}")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)")
         if (self.path or "").startswith("/api/"):
             self.send_header("Cache-Control", "no-store")
-
-        raw_path = (self.path or "")
-        path_only = raw_path.split("?")[0].lower()
         if path_only in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/chauffeur-touch-v2.png"):
             self.send_header("Cache-Control", "public, max-age=3600")
         elif ("?v=" in raw_path and path_only.endswith((".js", ".css"))) or path_only.endswith((".png", ".jpg", ".webp", ".svg", ".ico")):
@@ -3416,12 +3606,14 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     if invoice["delivery"] == "sent" and not invoice["archived_at"] and invoice["balance_pence"]
                     else "")
             is_pdf = invoice_print[2] == "pdf"
+            is_download = str(query.get("download", [""])[0]).strip() in ("1", "true", "yes")
             body = invoice_pdf.build(invoice, settings, link) if is_pdf else dispatch_invoices.markup(
                 invoice, printable=True, payment_details=settings, card_link=link).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/pdf" if is_pdf else "text/html; charset=utf-8")
             if is_pdf:
-                self.send_header("Content-Disposition", f'inline; filename="{dispatch_invoices.number(invoice["id"])}.pdf"')
+                disp = "attachment" if is_download else "inline"
+                self.send_header("Content-Disposition", f'{disp}; filename="{dispatch_invoices.number(invoice["id"])}.pdf"')
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -4291,11 +4483,19 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             eff_settings = dispatch_invoices.profile_settings(settings, inv.get("payment_profile") or "primary")
                             link = eff_settings.get("card_link") or invoice_card_url(inv)
                             attachment = (inv_code + ".pdf", invoice_pdf.build(inv, settings, link))
-                            cname = inv["client_name"] or "Customer"
-                            body = (f"<p>Dear {html.escape(cname)},</p><p>Please find attached your invoice for chauffeur services.</p>"
-                                    "<p>Best regards,<br>GA Chauffeur Services</p>")
-                            plain = f"Dear {cname},\n\nPlease find attached your invoice for chauffeur services.\n\nBest regards,\nGA Chauffeur Services"
-                            subj = f"GA Chauffeurs invoice {inv_code}" + (" (Resent)" if resend_flag else "")
+                            custom_subject = str(payload.get("email_subject") or "").strip()[:200]
+                            custom_body = str(payload.get("email_body") or "").strip()[:4000]
+                            if payload.get("save_signature") and payload.get("email_signature") is not None:
+                                sig_val = dispatch_invoices.clean(payload.get("email_signature"), "email signature", 1000)
+                                iconn.execute(
+                                    "INSERT INTO invoice_preferences(key,value) VALUES ('email_signature',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                    (sig_val,),
+                                )
+                                settings["email_signature"] = sig_val
+                            body, plain = dispatch_invoices.format_email_message(
+                                inv["client_name"], custom_body, settings.get("email_signature", "")
+                            )
+                            subj = custom_subject or (f"GA Chauffeurs invoice {inv_code}" + (" (Resent)" if resend_flag else ""))
                             now_ts = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
                             iconn.execute("UPDATE invoices SET delivery='queued' WHERE id=?", (invoice_id,))
                             se_id = iconn.execute(
@@ -4321,8 +4521,12 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             category="INVOICE", reference=inv_code, invoice_id=invoice_id,
                             pdf_attachment=pdf_attachment, archive_bcc=archive_bcc,
                         )
-                    sent, message = dispatch_invoices.deliver(db.get_connection, invoice_id, send_invoice_with_copy, invoice_pdf.build, invoice_card_url,
-                                                               resend=payload.get("resend") is True)
+                    sent, message = dispatch_invoices.deliver(
+                        db.get_connection, invoice_id, send_invoice_with_copy, invoice_pdf.build, invoice_card_url,
+                        resend=payload.get("resend") is True,
+                        custom_subject=str(payload.get("email_subject") or "").strip()[:200],
+                        custom_body=str(payload.get("email_body") or "").strip()[:4000],
+                    )
                     track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
                     with db.get_connection() as aconn:
                         if sent and track_meta.get("tracking_token"):
@@ -4408,6 +4612,19 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             settle_invoice_checkout(conn, invoice_id, expire=True)
                         dispatch_invoices.record_payment(conn, invoice_id, payload.get("kind"),
                                                          dispatch_invoices.pence(payload.get("amount")), payload.get("memo"))
+                    elif operation == "mark-paid":
+                        conn.execute("BEGIN IMMEDIATE")
+                        invoice_id = int(payload.get("id") or 0)
+                        invoice_guard = conn.execute("SELECT checkout_session FROM invoices WHERE id=?", (invoice_id,)).fetchone()
+                        if invoice_guard and invoice_guard["checkout_session"]:
+                            settle_invoice_checkout(conn, invoice_id, expire=True)
+                        paid_pence = dispatch_invoices.mark_paid_full(
+                            conn, invoice_id, str(payload.get("memo") or "Paid in full").strip()[:250]
+                        )
+                        record_user_audit(
+                            conn, actor, "INVOICE_MARKED_PAID", "invoice", dispatch_invoices.number(invoice_id),
+                            f"Marked paid in full ({dispatch_invoices.pounds(paid_pence)})"
+                        )
                     else:
                         self.send_json({"error": "Invalid invoice operation."}, 404)
                         return
@@ -7873,8 +8090,24 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
 
         invoice = None
         pending_extra_charge = None
+        dropoff_billing_summary = None
+        if action == "DROPPED_OFF":
+            dropped_booking = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
+            try:
+                dropped_booking, dropoff_billing_summary = apply_dropoff_driving_hours_and_congestion(
+                    conn, dropped_booking, chauffeur_id, now_str, act_lat=act_lat, act_lng=act_lng
+                )
+            except Exception as exc:
+                sys.stderr.write(f"[DROPOFF_BILLING] warning for {booking_id}: {exc}\n")
+
         if action == "COMPLETED":
             final_booking = dict(cursor.execute("SELECT * FROM bookings WHERE id=?", (booking_id,)).fetchone())
+            try:
+                final_booking, dropoff_billing_summary = apply_dropoff_driving_hours_and_congestion(
+                    conn, final_booking, chauffeur_id, now_str, act_lat=act_lat, act_lng=act_lng
+                )
+            except Exception as exc:
+                sys.stderr.write(f"[COMPLETED_BILLING] warning for {booking_id}: {exc}\n")
             if float(final_booking.get("extra_stops_fee") or 0) == 0:
                 try:
                     breadcrumbs = [
@@ -7916,8 +8149,8 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             invoice = dispatch_invoices.from_booking(conn, final_booking, completed=True)
             if pending_extra_charge and invoice:
                 cursor.execute(
-                    "UPDATE invoices SET delivery = 'review', comments = CASE WHEN comments = '' THEN ? ELSE comments END WHERE id = ? AND delivery = 'draft'",
-                    ("Extra stop charge awaiting Dispatch approval.", invoice[0]),
+                    "UPDATE invoices SET delivery = 'review' WHERE id = ? AND delivery = 'draft'",
+                    (invoice[0],),
                 )
 
         conn.commit()

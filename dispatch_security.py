@@ -100,7 +100,7 @@ def verify_totp(username, code, now=None):
 
 def create_session(user, ip, version, remember=False):
     token = secrets.token_urlsafe(32)
-    age = 30 * 86400 if remember else 12 * 3600
+    age = 90 * 86400 if remember else 7 * 86400
     with closing(db.get_connection()) as conn, conn:
         schema(conn)
         conn.execute("DELETE FROM secure_sessions WHERE expires<?", (int(time.time()),))
@@ -121,18 +121,35 @@ def read_token(headers):
         return ""
 
 
+def strict_session_ip_enabled():
+    return str(os.environ.get("DISPATCH_STRICT_SESSION_IP", "")).strip().lower() in ("1", "true", "yes", "on")
+
+
 def session(headers, credential_lookup, ip):
     token = read_token(headers)
-    if not token or not ip:
+    if not token:
         return None
-    with closing(db.get_connection()) as conn:
+    strict_ip = strict_session_ip_enabled()
+    if strict_ip and not ip:
+        return None
+    now = int(time.time())
+    token_digest = digest(token)
+    with closing(db.get_connection()) as conn, conn:
         schema(conn)
-        row = conn.execute("SELECT * FROM secure_sessions WHERE digest=?", (digest(token),)).fetchone()
-    if not row or row["expires"] <= time.time() or not hmac.compare_digest(row["ip"], digest(ip)):
-        return None
-    current = credential_lookup(row["username"])
-    if not current or not hmac.compare_digest(current["version"], row["credential_version"]):
-        return None
+        row = conn.execute("SELECT * FROM secure_sessions WHERE digest=?", (token_digest,)).fetchone()
+        if not row or row["expires"] <= now:
+            return None
+        if strict_ip and not hmac.compare_digest(row["ip"], digest(ip)):
+            return None
+        current = credential_lookup(row["username"])
+        if not current or not hmac.compare_digest(current["version"], row["credential_version"]):
+            return None
+        # Sliding renewal: keep remembered sessions alive across mobile/Wi-Fi networks.
+        if int(row["expires"]) - now < 80 * 86400:
+            conn.execute(
+                "UPDATE secure_sessions SET expires=?, ip=? WHERE digest=?",
+                (now + 90 * 86400, digest(ip) if ip else row["ip"], token_digest),
+            )
     return {key: current[key] for key in ("id", "username", "role", "display_name")}
 
 

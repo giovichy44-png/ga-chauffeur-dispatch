@@ -10,8 +10,8 @@
 <link rel="manifest" href="/invoices-app.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/invoices-icon-180.png?v=classic-ga">
 <link rel="icon" type="image/png" href="/invoices-icon-192.png?v=classic-ga">
-<link rel="stylesheet" href="/invoices.css?v=6">
-<script defer src="/invoices.js?v=16"></script>
+<link rel="stylesheet" href="/invoices.css?v=7">
+<script defer src="/invoices.js?v=17"></script>
 </head>
 <body>
 <header>
@@ -37,11 +37,12 @@
         <button type="button" data-inv-filter="open" aria-pressed="true">Active / Open</button>
         <button type="button" data-inv-filter="paid_by_year" aria-pressed="false">Completed &amp; Paid (by Year)</button>
         <button type="button" data-inv-filter="all" aria-pressed="false">All Invoices</button>
+        <button type="button" data-inv-filter="deleted" aria-pressed="false" id="tab-deleted-invoices">Deleted</button>
       </div>
       <div class="inv-search-wrap">
         <select id="paid-year-filter" aria-label="Filter paid invoices by year" hidden></select>
-        <input id="search" type="search" placeholder="Search invoice #, client, ref, or status">
-        <label class="check" style="min-height:auto;margin:0"><input id="show-deleted-invoices" type="checkbox"> Deleted</label>
+        <input id="search" type="search" placeholder="Search invoice #, client, ref, or deleted invoices">
+        <label class="check" style="min-height:auto;margin:0" hidden><input id="show-deleted-invoices" type="checkbox"> Deleted</label>
       </div>
     </div>
     <div id="invoice-list"></div>
@@ -93,6 +94,9 @@
       <label>Account number<input name="secondary_account_number"></label><label>BIC<input name="secondary_bic"></label>
       <label>IBAN<input name="secondary_iban"></label></div>
       <label>Optional SumUp or Stripe URL (Option 2)<input name="secondary_card_link" type="url" placeholder="Use Dispatch Stripe Checkout if left blank"></label>
+      <hr style="border:0;border-top:1px solid #d7ddd5;margin:18px 0;">
+      <h3>Default Invoice Email Signature</h3>
+      <label>Default signature used when emailing invoices<textarea name="email_signature" rows="3" maxlength="1000" placeholder="Best regards,&#10;George&#10;GA Chauffeur Services"></textarea></label>
       <label>Import payment details<input type="file" id="payment-details-file" accept="application/json,.json"></label>
       <div class="actions"><button type="submit">Save payment details</button></div>
     </form>
@@ -114,6 +118,21 @@
       <label>Amount (£)<input name="amount" type="number" min="0.01" step="0.01" required></label>
       <label>Reference or reason<input name="memo" maxlength="250"></label>
       <div class="actions"><button type="submit">Record amount</button><button id="payment-cancel" type="button" class="secondary">Cancel</button></div>
+    </form>
+  </dialog>
+  <dialog id="send-email-dialog" style="max-width:560px;width:calc(100% - 24px);">
+    <form id="send-email-form" method="dialog">
+      <h2 id="send-email-title">Edit Invoice Email Before Sending</h2>
+      <input type="hidden" name="id">
+      <input type="hidden" name="resend">
+      <p id="send-email-to" style="margin:0 0 10px;font-size:14px;"></p>
+      <label>Email subject<input name="email_subject" type="text" maxlength="200" required></label>
+      <label>Email message (edit greeting, body &amp; signature as needed)<textarea name="email_body" rows="8" maxlength="4000" required></textarea></label>
+      <label class="check" style="margin:6px 0 12px;"><input type="checkbox" name="save_signature" id="send-save-signature"> Save the bottom signature lines as my default signature</label>
+      <div class="actions">
+        <button type="submit" id="send-email-submit">Send Invoice Email (60s Undo)</button>
+        <button id="send-email-cancel" type="button" class="secondary">Cancel</button>
+      </div>
     </form>
   </dialog>
   <section id="editor" hidden>

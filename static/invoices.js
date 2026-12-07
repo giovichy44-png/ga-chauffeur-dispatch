@@ -85,11 +85,21 @@ function invoiceSendIssue(invoice) {
 
 async function changeInvoiceArchive(invoice) {
   const restoring = Boolean(invoice.archived_at);
-  if (!restoring && !confirm('Move ' + code(invoice.id) + ' to Deleted invoices?')) return;
+  if (!restoring && !confirm('Move ' + code(invoice.id) + ' to Deleted invoices? (You can retrieve/reinstate it anytime.)')) return;
   await api(restoring ? 'restore' : 'delete', {id:invoice.id});
   await load();
   show('invoices');
-  notice(restoring ? 'Invoice restored.' : 'Invoice deleted. Use Show deleted invoices to restore it.');
+  notice(restoring ? code(invoice.id) + ' reinstated to active invoices.' : code(invoice.id) + ' moved to Deleted. Search for it or open the Deleted tab anytime to retrieve it.');
+}
+
+async function markInvoicePaidFull(invoice) {
+  if (!invoice || invoice.archived_at || !(invoice.balance_pence > 0)) return;
+  if (!confirm('Mark ' + code(invoice.id) + ' as PAID IN FULL (' + money(invoice.balance_pence) + ')?')) return;
+  await api('mark-paid', {id: invoice.id, memo: 'Paid in full'});
+  await load();
+  const updated = state.invoices.find(row => row.id === invoice.id);
+  if (updated && !$('invoice-preview').hidden) previewInvoice(updated);
+  notice(code(invoice.id) + ' marked as Paid in full.');
 }
 
 function openPayment(invoice) {
@@ -99,21 +109,35 @@ function openPayment(invoice) {
   $('payment-dialog').showModal();
 }
 
-async function sendInvoice(invoice) {
+function defaultEmailSignature() {
+  const saved = String((state.payment_details && state.payment_details.email_signature) || '').trim();
+  return saved || 'Best regards,\nGeorge\nGA Chauffeur Services';
+}
+
+function extractSignatureFromBody(bodyText) {
+  const blocks = String(bodyText || '').trim().split(/\r?\n\s*\r?\n/).filter(Boolean);
+  return blocks.length > 1 ? blocks[blocks.length - 1].trim() : '';
+}
+
+function sendInvoice(invoice) {
   const issue = invoiceSendIssue(invoice);
   if (issue) throw Error(issue);
   const resend = invoice.delivery === 'sent';
-  if (!confirm((resend ? 'Send another copy of ' : 'Send invoice ') + code(invoice.id) + ' to ' + invoice.client_email + '? (You will have 60 seconds to click Retrieve Email if needed.)')) return;
-  const res = await api('send', {id:invoice.id, resend, queue_for_undo:true});
-  await load();
-  const updated = state.invoices.find(row => row.id === invoice.id);
-  if (!$('invoice-preview').hidden && updated) previewInvoice(updated);
-  if (res && res.queued) {
-    notice('Invoice queued (60s window) — click Retrieve Email below if sent by mistake.');
-    showInvoiceUndoBar(res);
-  } else {
-    notice('Invoice emailed with its PDF.');
-  }
+  const dlg = $('send-email-dialog');
+  const sform = $('send-email-form');
+  if (!dlg || !sform) return;
+  const invCode = code(invoice.id);
+  const recipientName = (invoice.client_name || 'Customer').trim();
+  const sig = defaultEmailSignature();
+  sform.reset();
+  sform.elements.id.value = String(invoice.id);
+  sform.elements.resend.value = resend ? '1' : '';
+  sform.elements.email_subject.value = 'GA Chauffeurs invoice ' + invCode + (resend ? ' (Resent)' : '');
+  sform.elements.email_body.value = `Dear ${recipientName},\n\nPlease find attached your invoice for chauffeur services.\n\n${sig}`;
+  $('send-email-title').textContent = (resend ? 'Resend ' : 'Email ') + invCode;
+  $('send-email-to').textContent = 'To: ' + invoice.client_email;
+  dlg.showModal();
+  sform.elements.email_body.focus();
 }
 
 let invUndoTimer = null;
@@ -161,19 +185,39 @@ function showInvoiceUndoBar(q) {
 
 function previewInvoice(invoice) {
   show('invoice-preview');
-  $('preview-title').textContent = code(invoice.id) + ' · ' + invoice.client_name;
+  $('preview-title').textContent = code(invoice.id) + ' · ' + invoice.client_name + (invoice.archived_at ? ' (Deleted)' : '');
   const pdf = '/api/dispatch/invoices/' + invoice.id + '/pdf';
+  const printUrl = '/api/dispatch/invoices/' + invoice.id + '/print';
   $('preview-pdf').src = pdf + '?v=' + Date.now();
   $('invoice-card-payment-note').hidden = Boolean(invoice.archived_at || invoice.delivery === 'sent' || !invoice.balance_pence);
-  const download = document.createElement('a');
-  download.href = pdf;
-  download.target = '_blank';
-  download.rel = 'noopener';
-  download.textContent = 'Open PDF in new tab';
-  const controls = [download, button('Back to invoices', () => show('invoices'))];
+
+  const backInv = button('← Back to Invoices', () => show('invoices'));
+  const backDisp = document.createElement('a');
+  backDisp.href = '/';
+  backDisp.className = 'secondary';
+  backDisp.textContent = '← Back to Dispatch';
+  backDisp.style.cssText = 'display:inline-flex;align-items:center;padding:8px 12px;border-radius:8px;text-decoration:none;border:1px solid #c6cfc3;color:#17211c;font-weight:600;background:#fff;';
+
+  const dlPdf = document.createElement('a');
+  dlPdf.href = pdf + '?download=1';
+  dlPdf.download = code(invoice.id) + '.pdf';
+  dlPdf.textContent = 'Download PDF';
+  dlPdf.style.cssText = 'display:inline-flex;align-items:center;padding:8px 12px;border-radius:8px;text-decoration:none;background:#17211c;color:#fff;font-weight:600;';
+
+  const htmlView = document.createElement('a');
+  htmlView.href = printUrl;
+  htmlView.textContent = 'Printable View';
+  htmlView.style.cssText = 'display:inline-flex;align-items:center;padding:8px 12px;border-radius:8px;text-decoration:none;border:1px solid #c6cfc3;color:#17211c;font-weight:600;background:#fff;';
+
+  const controls = [backInv, backDisp, dlPdf, htmlView];
   if (!invoice.archived_at && invoice.delivery !== 'sending') controls.push(button(invoice.delivery === 'sent' ? 'Revise invoice' : 'Edit invoice', () => editInvoice(invoice)));
   controls.push(button('Duplicate invoice', () => duplicateInvoice(invoice)));
-  if (!invoice.archived_at && invoice.balance_pence > 0) controls.push(button('Record payment or deduction', () => openPayment(invoice)));
+  if (!invoice.archived_at && invoice.balance_pence > 0) {
+    const paidBtn = button('✓ Paid in full', () => markInvoicePaidFull(invoice));
+    paidBtn.style.cssText = 'background:#15803d;color:#fff;border-color:#15803d;font-weight:700;';
+    controls.push(paidBtn);
+    controls.push(button('Partial / Deduction', () => openPayment(invoice)));
+  }
   if (invoice.checkout_session) controls.push(button('Refresh card status', async () => {
     await api('sync-payment', {id:invoice.id});
     await load();
@@ -182,9 +226,11 @@ function previewInvoice(invoice) {
   $('preview-actions').replaceChildren(...controls);
   const send = button(invoice.delivery === 'sent' ? 'Email another copy' : 'Email invoice to client', () => sendInvoice(invoice));
   send.classList.remove('secondary');
+  const archiveBtn = button(invoice.archived_at ? '↩ Retrieve / Reinstate' : 'Delete invoice', () => changeInvoiceArchive(invoice));
+  if (invoice.archived_at) archiveBtn.style.cssText = 'background:#15803d;color:#fff;border-color:#15803d;font-weight:700;';
   $('preview-footer').replaceChildren(
-    button('Back to invoices', () => show('invoices')),
-    button(invoice.archived_at ? 'Restore invoice' : 'Delete invoice', () => changeInvoiceArchive(invoice)),
+    button('← Back to Invoices', () => show('invoices')),
+    archiveBtn,
     ...(!invoice.archived_at ? [send] : [])
   );
 }
@@ -243,6 +289,12 @@ function buildInvoiceCard(invoice) {
   vatBadge.textContent = hasVat ? `VAT ${Number(invoice.vat_percent || 20)}%` : 'No VAT';
 
   head.append(codeEl, clientEl, statusBadge, vatBadge);
+  if (invoice.archived_at) {
+    const delBadge = document.createElement('span');
+    delBadge.className = 'inv-badge failed';
+    delBadge.textContent = 'Deleted';
+    head.append(delBadge);
+  }
 
   const journeyStatus = invoice.booking_id && invoice.booking_status !== 'COMPLETED' ? 'Awaiting journey completion' : '';
   const meta = document.createElement('p');
@@ -273,8 +325,15 @@ function buildInvoiceCard(invoice) {
   if (!invoice.archived_at && invoice.delivery !== 'sending') controls.append(button(invoice.delivery === 'sent' ? 'Revise' : 'Edit', () => editInvoice(invoice)));
   controls.append(button('Duplicate', () => duplicateInvoice(invoice)));
   if (!invoice.archived_at && !invoiceSendIssue(invoice)) controls.append(button(invoice.delivery === 'sent' ? 'Resend' : 'Email', () => sendInvoice(invoice)));
-  if (!invoice.archived_at && invoice.balance_pence > 0) controls.append(button('Record payment', () => openPayment(invoice)));
-  controls.append(button(invoice.archived_at ? 'Restore' : 'Delete', () => changeInvoiceArchive(invoice)));
+  if (!invoice.archived_at && invoice.balance_pence > 0) {
+    const paidBtn = button('✓ Paid', () => markInvoicePaidFull(invoice));
+    paidBtn.style.cssText = 'background:#15803d;color:#fff;border-color:#15803d;font-weight:700;';
+    controls.append(paidBtn);
+    controls.append(button('Partial / Deduct', () => openPayment(invoice)));
+  }
+  const archBtn = button(invoice.archived_at ? '↩ Retrieve' : 'Delete', () => changeInvoiceArchive(invoice));
+  if (invoice.archived_at) archBtn.style.cssText = 'background:#15803d;color:#fff;border-color:#15803d;font-weight:700;';
+  controls.append(archBtn);
 
   row.append(main, amounts, controls);
   return row;
@@ -283,20 +342,29 @@ function buildInvoiceCard(invoice) {
 function renderInvoices() {
   renderInvoiceKpis();
   const search = $('search').value.toLowerCase().trim();
-  const deleted = $('show-deleted-invoices').checked;
+  const delCount = state.invoices.filter(i => Boolean(i.archived_at)).length;
+  const delTab = $('tab-deleted-invoices');
+  if (delTab) delTab.textContent = delCount ? `Deleted (${delCount})` : 'Deleted';
+  const deleted = state.invFilter === 'deleted' || $('show-deleted-invoices').checked;
   const yearSelect = $('paid-year-filter');
-  const filterMode = deleted ? 'all' : (state.invFilter || 'open');
+  const filterMode = deleted ? 'deleted' : (state.invFilter || 'open');
 
   document.querySelectorAll('[data-inv-filter]').forEach(btn => {
-    btn.setAttribute('aria-pressed', String(!deleted && btn.dataset.invFilter === filterMode));
+    btn.setAttribute('aria-pressed', String(btn.dataset.invFilter === filterMode));
   });
 
   const matching = state.invoices.filter(invoice => {
-    if (Boolean(invoice.archived_at) !== deleted) return false;
-    if (!deleted && filterMode === 'open' && invoice.paid) return false;
-    if (!deleted && filterMode === 'paid_by_year' && !invoice.paid) return false;
-    return [code(invoice.id), invoice.client_name, invoice.booking_reference, statusOf(invoice), yearOfInvoice(invoice)]
+    const isDeleted = Boolean(invoice.archived_at);
+    const matchesQuery = [code(invoice.id), invoice.client_name, invoice.booking_reference, statusOf(invoice), yearOfInvoice(invoice), isDeleted ? 'deleted' : '']
       .join(' ').toLowerCase().includes(search);
+    if (!matchesQuery) return false;
+    if (filterMode === 'deleted') return isDeleted;
+    // When searching, also surface matching deleted invoices so they can be retrieved/reinstated immediately!
+    if (search && isDeleted) return true;
+    if (isDeleted) return false;
+    if (filterMode === 'open' && invoice.paid) return false;
+    if (filterMode === 'paid_by_year' && !invoice.paid) return false;
+    return true;
   });
 
   if (!deleted && filterMode === 'paid_by_year') {
@@ -716,6 +784,41 @@ form.onsubmit = async event => {
   } finally { submitter.disabled = false; }
 };
 $('payment-cancel').onclick = () => $('payment-dialog').close();
+if ($('send-email-cancel')) $('send-email-cancel').onclick = () => $('send-email-dialog').close();
+if ($('send-email-form')) {
+  $('send-email-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const sform = $('send-email-form');
+    const submitBtn = $('send-email-submit');
+    submitBtn.disabled = true;
+    try {
+      const invoiceId = Number(sform.elements.id.value);
+      const resend = sform.elements.resend.value === '1';
+      const email_subject = sform.elements.email_subject.value.trim();
+      const email_body = sform.elements.email_body.value.trim();
+      const save_signature = Boolean(sform.elements.save_signature && sform.elements.save_signature.checked);
+      const email_signature = save_signature ? extractSignatureFromBody(email_body) : undefined;
+      const res = await api('send', {
+        id: invoiceId, resend, queue_for_undo: true,
+        email_subject, email_body, save_signature, email_signature
+      });
+      $('send-email-dialog').close();
+      await load();
+      const updated = state.invoices.find(row => row.id === invoiceId);
+      if (!$('invoice-preview').hidden && updated) previewInvoice(updated);
+      if (res && res.queued) {
+        notice('Invoice queued (60s window) — click Retrieve Email below if sent by mistake.');
+        showInvoiceUndoBar(res);
+      } else {
+        notice('Invoice emailed with its PDF.');
+      }
+    } catch (error) {
+      notice(error.message);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+}
 submit($('payment-form'), 'payment', data => Object.fromEntries(data), () => {
   const id = $('payment-form').elements.id.value;
   $('payment-dialog').close();

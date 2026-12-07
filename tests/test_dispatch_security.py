@@ -58,7 +58,11 @@ class SecurityTests(unittest.TestCase):
         token,age=security.create_session(USER,'192.0.2.1','version-1',True)
         headers={'Cookie':security.cookie(token,age)}
         self.assertEqual(security.session(headers,lambda _:USER,'192.0.2.1')['username'],'test-admin')
-        self.assertIsNone(security.session(headers,lambda _:USER,'192.0.2.2'))
+        # Roaming mobile/Wi-Fi sessions remain signed in across IP changes by default
+        self.assertEqual(security.session(headers,lambda _:USER,'192.0.2.2')['username'],'test-admin')
+        # Strict IP pinning remains enforceable via DISPATCH_STRICT_SESSION_IP=1
+        with patch.dict(os.environ, {'DISPATCH_STRICT_SESSION_IP': '1'}):
+            self.assertIsNone(security.session(headers,lambda _:USER,'192.0.2.99'))
         self.assertIsNone(security.session(headers,lambda _:dict(USER,version='changed'),'192.0.2.1'))
         self.assertIsNone(security.session(headers,lambda _:None,'192.0.2.1'))
         with db.get_connection() as conn:
