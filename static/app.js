@@ -25,6 +25,8 @@ const App = {
   initialLoadDone: false,
   knownBookingIds: new Set(),
   knownBookingDetails: new Map(),
+  knownBookingStatuses: new Map(),
+  dismissedArrivalBanners: new Set(),
   pendingAlerts: [],
   urgentBookings: [],
   alertTimer: null,
@@ -304,6 +306,92 @@ function bookingDetailsSignature(booking) {
   ]);
 }
 
+function normalizeDispatchWhatsAppPhone(rawPhone) {
+  const text = String(rawPhone || '').trim();
+  if (!text) return '';
+  const hasPlus = text.startsWith('+');
+  let digits = text.replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  else if (!hasPlus && digits.startsWith('0')) digits = '44' + digits.slice(1);
+  if (digits.startsWith('440') && digits.length >= 12) digits = '44' + digits.slice(3);
+  return (digits.length >= 8 && digits.length <= 15) ? digits : '';
+}
+
+function buildArrivalWhatsAppInfo(booking) {
+  const waDigits = normalizeDispatchWhatsAppPhone(booking.customer_phone);
+  const ch = (App.chauffeurs || []).find(c => c.id === booking.chauffeur_id);
+  const chNameFull = booking.chauffeur_name || (ch && ch.name) || 'Your chauffeur';
+  const chFirst = String(chNameFull).trim().split(/\s+/)[0] || 'Your chauffeur';
+  const chPhone = (ch && ch.phone) || '+44 7886 622082';
+  const plate = booking.assigned_vehicle_plate || booking.license_plate || (ch && ch.license_plate) || '';
+  const model = booking.assigned_vehicle_model || booking.vehicle_model || (ch && ch.vehicle_model) || formatVehTierLabel(booking.vehicle_class);
+  const vehLine = plate && !String(model).toLowerCase().includes(String(plate).toLowerCase())
+    ? `${model} (${plate})` : model;
+  const pickup = booking.pickup_address || '';
+  const text = [
+    `Dear ${booking.customer_name || 'Passenger'},`,
+    '',
+    `Your GA Chauffeur has arrived for booking ${booking.confirmation_code || booking.id}.`,
+    `Pickup: ${pickup}`,
+    `Chauffeur: ${chFirst}`,
+    `Vehicle: ${vehLine}`,
+    `Chauffeur mobile: ${chPhone}`,
+    '',
+    'Please contact us should you require any further assistance.'
+  ].join('\n');
+  return {
+    digits: waDigits,
+    text,
+    url: waDigits ? `https://wa.me/${waDigits}?text=${encodeURIComponent(text)}` : ''
+  };
+}
+
+window.dismissArrivalWhatsAppBanner = function(bookingId) {
+  App.dismissedArrivalBanners.add(String(bookingId));
+  renderArrivedWhatsAppBanner(App.bookings || []);
+};
+
+window.openArrivalWhatsAppForBooking = function(bookingId) {
+  const b = (App.bookings || []).find(row => row.id === bookingId);
+  if (!b) return;
+  const info = buildArrivalWhatsAppInfo(b);
+  if (!info.url) {
+    showToast('This booking does not have a valid passenger mobile number for WhatsApp.');
+    return;
+  }
+  window.open(info.url, '_blank', 'noopener');
+};
+
+function renderArrivedWhatsAppBanner(bookings) {
+  const banner = document.getElementById('arrived-whatsapp-banner');
+  const listEl = document.getElementById('arrived-banner-list');
+  if (!banner || !listEl) return;
+  const arrivedJobs = (bookings || []).filter(
+    b => b.status === 'ARRIVED' && !App.dismissedArrivalBanners.has(String(b.id))
+  );
+  if (!arrivedJobs.length) {
+    banner.style.display = 'none';
+    listEl.innerHTML = '';
+    return;
+  }
+  banner.style.display = 'flex';
+  listEl.innerHTML = arrivedJobs.map(b => {
+    const wa = buildArrivalWhatsAppInfo(b);
+    const chLabel = b.chauffeur_name ? `${escapeHtml(b.chauffeur_name)} has arrived` : 'Chauffeur has arrived';
+    const waBtn = wa.url
+      ? `<a href="${wa.url}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:5px;padding:6px 12px;border-radius:6px;background:#25D366;color:#052e16;font-weight:800;font-size:12px;text-decoration:none;white-space:nowrap;">💬 Send Arrival via WhatsApp</a>`
+      : `<span style="font-size:11.5px;color:#fde68a;">No passenger mobile on booking</span>`;
+    return `
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;">
+        <span><strong style="color:#86efac;">${chLabel}</strong> · <span style="font-family:monospace;color:#fde68a;font-weight:700;">${escapeHtml(b.confirmation_code)}</span> (${escapeHtml(b.customer_name)})</span>
+        ${waBtn}
+        <button type="button" class="btn btn-secondary" style="padding:4px 9px;font-size:11px;" onclick="dismissArrivalWhatsAppBanner('${escapeHtml(b.id)}')">Dismiss</button>
+      </div>
+    `;
+  }).join('');
+}
+
 function checkLiveNotificationsAndUrgency(newBookings) {
   if (App.initialLoadDone) {
     for (const b of newBookings) {
@@ -311,7 +399,12 @@ function checkLiveNotificationsAndUrgency(newBookings) {
         playNewBookingSound();
         showToast(`🔔 NEW BOOKING ${b.confirmation_code}: ${b.customer_name} (${b.pickup_datetime})`);
       } else {
-        if (App.knownBookingDetails.get(b.id) !== bookingDetailsSignature(b)) {
+        const prevStatus = App.knownBookingStatuses.get(b.id);
+        if (prevStatus && prevStatus !== 'ARRIVED' && b.status === 'ARRIVED') {
+          App.dismissedArrivalBanners.delete(String(b.id));
+          playStatusBlipSound();
+          showToast(`📍 ${b.chauffeur_name || 'Chauffeur'} arrived for ${b.confirmation_code} (${b.customer_name}) — WhatsApp button ready!`);
+        } else if (App.knownBookingDetails.get(b.id) !== bookingDetailsSignature(b)) {
           playStatusBlipSound();
           showToast(`Booking updated ${b.confirmation_code}`);
         }
@@ -321,7 +414,9 @@ function checkLiveNotificationsAndUrgency(newBookings) {
 
   App.knownBookingIds = new Set(newBookings.map(b => b.id));
   App.knownBookingDetails = new Map(newBookings.map(b => [b.id, bookingDetailsSignature(b)]));
+  App.knownBookingStatuses = new Map(newBookings.map(b => [b.id, b.status]));
   App.initialLoadDone = true;
+  renderArrivedWhatsAppBanner(newBookings);
 
   const allUrgent = newBookings.filter(b => getBookingUrgency(b)).map(b => ({
     b, mins: getMinutesUntilPickup(b.pickup_datetime)
@@ -979,6 +1074,7 @@ function runDispatchJobAction(bookingId, select) {
     reinstate: reinstateCompletedBooking,
     refund: openRefundBookingModal,
     email: sendBookingConfirmationEmail,
+    whatsappArrival: openArrivalWhatsAppForBooking,
     editInvoice: openBookingInvoice,
     invoice: requestTaxInvoice,
     voucher: viewVoucher,
@@ -1095,6 +1191,10 @@ function renderCdsDispatchTable(filtered) {
     const liveChipBtn = isLiveStatus
       ? `<button type="button" class="live-map-chip-btn" onclick="event.stopPropagation(); focusChauffeurOnLiveMap('${escapeHtml(b.chauffeur_id)}', '${b.id}')" title="Highlight chauffeur on Live Map">📍 Live</button>`
       : '';
+    const arrWaInfo = b.status === 'ARRIVED' ? buildArrivalWhatsAppInfo(b) : null;
+    const arrivedWaChip = (arrWaInfo && arrWaInfo.url)
+      ? `<a href="${arrWaInfo.url}" target="_blank" rel="noopener" onclick="event.stopPropagation()" title="Send preloaded arrival message to passenger via WhatsApp" style="display:inline-flex;align-items:center;gap:3px;margin-left:4px;padding:2px 7px;border-radius:4px;background:#25D366;color:#052e16;font-size:10.5px;font-weight:800;text-decoration:none;white-space:nowrap;">💬 WhatsApp</a>`
+      : '';
     const adminCanInvoice = isAdminUser();
 
     const mainRowHtml = `
@@ -1120,7 +1220,7 @@ function renderCdsDispatchTable(filtered) {
         <td><span class="excel-cell-truncate">${escapeHtml(shortPu)} &rarr; ${escapeHtml(shortDo)}</span>${flightTag}</td>
         <td>${escapeHtml(vehicleLabel)}</td>
         <td>${escapeHtml(b.chauffeur_id ? ([b.chauffeur_call_sign, b.chauffeur_name].filter(Boolean).join(' · ') || 'Allocated') : 'Unallocated')}</td>
-        <td class="dispatch-status-cell"><span class="dispatch-status-dot" data-status="${escapeHtml(statusColour)}" role="img" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}"></span> ${escapeHtml(statusLabel)}${liveChipBtn}</td>
+        <td class="dispatch-status-cell"><span class="dispatch-status-dot" data-status="${escapeHtml(statusColour)}" role="img" aria-label="${escapeHtml(statusLabel)}" title="${escapeHtml(statusLabel)}"></span> ${escapeHtml(statusLabel)}${liveChipBtn}${arrivedWaChip}</td>
         <td class="dispatch-action-cell">
           <select class="dispatch-job-action" aria-label="Actions for ${escapeHtml(b.confirmation_code)}" onchange="runDispatchJobAction('${b.id}', this)">
             <option value="">Actions</option>
@@ -1132,6 +1232,7 @@ function renderCdsDispatchTable(filtered) {
             <option value="duplicate">Duplicate booking</option>
             <option value="delete">Delete test booking</option>`}
             <option value="email">Resend confirmation email</option>
+            ${b.customer_phone ? '<option value="whatsappArrival">💬 Send arrival via WhatsApp</option>' : ''}
             ${adminCanInvoice && b.invoice_id ? '<option value="editInvoice">Edit invoice</option>' : ''}
             ${adminCanInvoice ? '<option value="invoice">Request tax invoice</option>' : ''}
             <option value="voucher">View voucher</option>
@@ -1234,7 +1335,7 @@ function renderCdsDispatchTable(filtered) {
             <div class="excel-drawer-box">
               <div class="excel-drawer-title">👤 Passenger &amp; Chauffeur Details</div>
               <div style="color:#fff;font-weight:700;font-size:14px;">${escapeHtml(b.customer_name)}</div>
-              <div style="margin-top:4px;">📞 <a href="tel:${cleanPhone}" style="color:var(--gold);">${escapeHtml(b.customer_phone)}</a> &nbsp;•&nbsp; <a href="https://wa.me/${cleanPhone.replace('+', '')}" target="_blank" style="color:#4ade80;">WhatsApp ↗</a></div>
+              <div style="margin-top:4px;">📞 <a href="tel:${cleanPhone}" style="color:var(--gold);">${escapeHtml(b.customer_phone)}</a> &nbsp;•&nbsp; <a href="https://wa.me/${cleanPhone.replace('+', '')}" target="_blank" style="color:#4ade80;">WhatsApp ↗</a>${(() => { const w = buildArrivalWhatsAppInfo(b); return w.url ? ` &nbsp;•&nbsp; <a href="${w.url}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:4px;background:#25D366;color:#052e16;font-size:11px;font-weight:800;text-decoration:none;">💬 Send Arrival WhatsApp</a>` : ''; })()}</div>
               <div style="margin-top:3px;color:var(--text-muted);">✉️ ${escapeHtml(b.customer_email || 'No email')}</div>
               <div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">
                 <span style="color:var(--text-muted);font-size:11.5px;">Vehicle Requested:</span> <strong style="color:var(--gold);">${escapeHtml(formatVehTierLabel(b.vehicle_class))}</strong> (${b.passenger_count || 1} Pax, ${b.luggage_count || 0} Bags)

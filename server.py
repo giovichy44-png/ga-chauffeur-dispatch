@@ -8496,6 +8496,15 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             result["invoice_sent"] = False
         # Customer notifications are strictly limited to Booking Confirmation and Chauffeur Arrival Notification (when ticked on the booking).
 
+        if action == "ARRIVED":
+            arr_driver = (chauffeur or {}).get("name") or "Chauffeur"
+            arr_ref = booking.get("confirmation_code") or booking_id
+            arr_cust = booking.get("customer_name") or "Passenger"
+            try:
+                dispatch_push.notify(f"📍 {arr_driver} arrived for {arr_ref} ({arr_cust}) — open Dispatch to WhatsApp passenger")
+            except Exception:
+                pass
+
         event_payload = {
             "booking_id": booking_id,
             "action": action,

@@ -130,6 +130,14 @@
     </div>
   </div>
 
+  <!-- LIVE CHAUFFEUR ARRIVED NOTIFICATION BAR (1-CLICK WHATSAPP FROM DISPATCH) -->
+  <div id="arrived-whatsapp-banner" style="display: none; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 11px 18px; background: linear-gradient(90deg, rgba(6,78,59,0.92), rgba(16,185,129,0.22)); border-bottom: 1px solid rgba(37,211,102,0.55); color: #ecfdf5;">
+    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+      <span style="font-size: 20px;">📍</span>
+      <div id="arrived-banner-list" style="display: flex; flex-direction: column; gap: 6px;"></div>
+    </div>
+  </div>
+
   <section id="dispatch-persistent-alerts" class="persistent-alert" hidden aria-label="Unacknowledged updates">
     <strong id="dispatch-alert-heading">Updates</strong>
     <button type="button" class="btn btn-gold" id="dispatch-alert-booking" onclick="reviewDispatchAlert()"></button>
@@ -1242,6 +1250,6 @@
   <script src="/journey-stops.js?v=2"></script>
   <script src="/ga-phone-push.js?v=4"></script>
   <div id="email-undo-bar" hidden aria-live="polite" role="status"></div>
-  <script src="app.js?v=dispatch-20261213b"></script>
+  <script src="app.js?v=dispatch-20261213c"></script>
 </body>
 </html>
