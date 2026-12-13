@@ -8479,6 +8479,7 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             "arrival_whatsapp_note": arrival_whatsapp.get("note") or "",
             "arrival_whatsapp_url": arrival_whatsapp.get("wa_url") or "",
             "arrival_whatsapp_phone": arrival_whatsapp.get("recipient") or "",
+            "arrival_whatsapp_text": arrival_whatsapp.get("text") or "",
         }
         if pending_extra_charge:
             result["pending_extra_charge"] = pending_extra_charge
