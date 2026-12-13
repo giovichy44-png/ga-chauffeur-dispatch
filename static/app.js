@@ -2621,6 +2621,8 @@ async function openAllocateModal(bookingId) {
   });
   const vehicles = matchingVehicles;
   if (choiceList) {
+    const canEmailClient = Boolean(booking.customer_email && String(booking.customer_email).includes('@'));
+    const defaultSendAlloc = canEmailClient && booking.send_booking_confirmation !== 0;
     choiceList.innerHTML = vehicles.length ? `
       <form id="allocate-vehicle-form">
         <label for="allocation-vehicle">Vehicle</label>
@@ -2633,6 +2635,10 @@ async function openAllocateModal(bookingId) {
           <option value="">Select chauffeur</option>
           ${App.chauffeurs.map(ch => `<option value="${escapeHtml(ch.id)}">${escapeHtml([ch.call_sign, ch.name].filter(Boolean).join(' · '))}</option>`).join('')}
         </select>
+        <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;font-size:12.5px;color:#e2e8f0;cursor:${canEmailClient ? 'pointer' : 'not-allowed'};opacity:${canEmailClient ? '1' : '0.6'};">
+          <input type="checkbox" id="allocation-send-email" ${defaultSendAlloc ? 'checked' : ''} ${canEmailClient ? '' : 'disabled'} style="width:15px;height:15px;accent-color:#c9b894;">
+          <span>Email chauffeur &amp; vehicle details to client${canEmailClient ? ` (${escapeHtml(booking.customer_email)})` : ' (no client email on booking)'}</span>
+        </label>
         <button type="submit" class="btn btn-gold">Allocate vehicle and chauffeur</button>
       </form>
     ` : '<p>No fleet vehicles match the booked vehicle class.</p>';
@@ -2640,6 +2646,7 @@ async function openAllocateModal(bookingId) {
     if (form) {
       const vehicle = document.getElementById('allocation-vehicle');
       const chauffeur = document.getElementById('allocation-chauffeur');
+      const sendEmailEl = document.getElementById('allocation-send-email');
       chauffeur.value = booking.chauffeur_id || '';
       const assigned = vehicles.find(candidate => candidate.license_plate === booking.license_plate);
       if (assigned) vehicle.value = 'fleet:' + assigned.id;
@@ -2654,7 +2661,8 @@ async function openAllocateModal(bookingId) {
         const submit = form.querySelector('button');
         submit.disabled = true;
         try {
-          await assignVehicle(chauffeur.value, vehicle.value);
+          const sendAllocEmail = Boolean(sendEmailEl && !sendEmailEl.disabled && sendEmailEl.checked);
+          await assignVehicle(chauffeur.value, vehicle.value, sendAllocEmail);
         } finally {
           submit.disabled = false;
         }
@@ -2665,19 +2673,33 @@ async function openAllocateModal(bookingId) {
   document.getElementById('modal-allocate').style.display = 'flex';
 }
 
-async function assignVehicle(chauffeurId, vehicleId) {
+async function assignVehicle(chauffeurId, vehicleId, sendAllocationEmail = true) {
   if (!App.allocatingJobId) return;
 
   try {
     const res = await fetch(`/api/bookings/${App.allocatingJobId}/allocate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chauffeur_id: chauffeurId, vehicle_id: vehicleId })
+      body: JSON.stringify({
+        chauffeur_id: chauffeurId,
+        vehicle_id: vehicleId,
+        send_allocation_email: Boolean(sendAllocationEmail)
+      })
     });
     const data = await res.json();
     if (data.success) {
       closeModal('modal-allocate');
-      showToast('Vehicle and chauffeur allocated.');
+      if (sendAllocationEmail) {
+        if (data.allocation_email_sent) {
+          showToast('✅ Vehicle & chauffeur allocated — driver details emailed to client.');
+        } else if (data.allocation_email_note) {
+          showToast(`⚠️ Allocated, but driver details email failed: ${data.allocation_email_note}`);
+        } else {
+          showToast('Vehicle and chauffeur allocated.');
+        }
+      } else {
+        showToast('Vehicle and chauffeur allocated (no email sent).');
+      }
       loadData();
     } else {
       showToast(data.error || 'Unable to allocate this vehicle.');
@@ -3623,8 +3645,9 @@ function renderOutboxTable() {
     const isQueued = Boolean(qMatch) || rawStatus === 'QUEUED';
     const isRetrieved = rawStatus === 'RETRIEVED';
     const isFailed = rawStatus.includes('FAIL') || rawStatus === 'BOUNCED';
-    const isOpened = !isQueued && !isRetrieved && (rawStatus === 'OPENED' || Boolean(c.opened_at) || Number(c.open_count || 0) > 0);
-    const isDelivered = !isQueued && !isRetrieved && !isFailed && (rawStatus === 'DELIVERED' || Boolean(c.delivered_at));
+    const isDelayed = !isQueued && !isRetrieved && !isFailed && rawStatus === 'DELAYED';
+    const isOpened = !isQueued && !isRetrieved && !isFailed && (rawStatus === 'OPENED' || Boolean(c.opened_at) || Number(c.open_count || 0) > 0);
+    const isDelivered = !isQueued && !isRetrieved && !isFailed && !isDelayed && (rawStatus === 'DELIVERED' || Boolean(c.delivered_at));
     const openCount = Number(c.open_count || 0);
     const shortTime = ts => ts ? String(ts).slice(11, 16) : '';
     let statusBadgeHtml = '';
@@ -3634,7 +3657,9 @@ function renderOutboxTable() {
     } else if (isRetrieved) {
       statusBadgeHtml = `<span class="email-status-pill email-status-retrieved">↩️ Retrieved (Not Sent)</span>`;
     } else if (isFailed) {
-      statusBadgeHtml = `<span class="email-status-pill email-status-failed">❌ ${rawStatus === 'BOUNCED' ? 'Bounced' : 'Failed'}</span>`;
+      statusBadgeHtml = `<span class="email-status-pill email-status-failed" title="${escapeHtml(c.detail || 'Delivery failed')}">❌ ${rawStatus === 'BOUNCED' ? 'Bounced' : 'Failed'}</span>`;
+    } else if (isDelayed) {
+      statusBadgeHtml = `<span class="email-status-pill email-status-queued" title="${escapeHtml(c.detail || 'Delivery delayed by recipient mail server')}">⏱️ Delayed</span>`;
     } else if (isOpened) {
       const openMeta = [shortTime(c.opened_at), openCount > 1 ? `${openCount}×` : ''].filter(Boolean).join(' · ');
       statusBadgeHtml = `<span class="email-status-pill email-status-opened" title="Delivered: ${escapeHtml(c.delivered_at || c.sent_at || '')} · Opened: ${escapeHtml(c.opened_at || '')}">👁️ Opened${openMeta ? ` (${escapeHtml(openMeta)})` : ''}</span>`;
@@ -3642,7 +3667,7 @@ function renderOutboxTable() {
       const delMeta = shortTime(c.delivered_at);
       statusBadgeHtml = `<span class="email-status-pill email-status-delivered" title="Delivered: ${escapeHtml(c.delivered_at || c.sent_at || '')}">✅ Delivered${delMeta ? ` (${escapeHtml(delMeta)})` : ''}</span>`;
     } else {
-      statusBadgeHtml = `<span class="email-status-pill email-status-sent">📤 Sent</span>`;
+      statusBadgeHtml = `<span class="email-status-pill email-status-sent" title="${escapeHtml(c.detail || 'Accepted by mail provider, awaiting recipient delivery confirmation')}">📤 Sent</span>`;
     }
     const catUpper = String(c.category || c.channel || '').toUpperCase();
     const isInvoice = catUpper === 'INVOICE';
@@ -3717,6 +3742,7 @@ window.openSentEmailCopy = function(emailId) {
       <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Sent At</span><strong>${escapeHtml(item.sent_at || '-')}</strong></div>
       <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Delivery Status</span><strong>${escapeHtml(statusText)}</strong> (${escapeHtml(delInfo)})</div>
       <div><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Client Read Status</span><strong>${escapeHtml(openInfo)}</strong></div>
+      ${item.detail ? `<div style="grid-column:1 / -1;"><span style="display:block;font-size:10px;text-transform:uppercase;color:var(--text-dim);">Provider / Delivery Note</span><span style="color:${statusText.includes('FAIL') || statusText === 'BOUNCED' ? '#f87171' : '#e2e8f0'};">${escapeHtml(item.detail)}</span></div>` : ''}
     </div>
     <div style="font-size:13px; color:#f8fafc;"><strong>Subject:</strong> ${escapeHtml(item.subject || '(No subject)')}</div>
     <pre style="margin:0; padding:14px; background:#0d1310; border:1px solid var(--border); border-radius:8px; color:#edf0ea; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12.5px; line-height:1.55; white-space:pre-wrap; word-break:break-word; max-height:46vh; overflow-y:auto;">${escapeHtml(rawBody)}</pre>

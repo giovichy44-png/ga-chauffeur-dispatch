@@ -1777,14 +1777,27 @@ def _get_ssl_context():
     return ssl.create_default_context()
 
 _EMAIL_TRACK_TLS = threading.local()
+_RESEND_API_LOCK = threading.Lock()
+_RESEND_LAST_CALL_MONO = 0.0
 TRACKING_PIXEL_GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+
+def _wait_for_resend_slot(min_interval=0.6):
+    """Pace outbound Resend API calls safely below Resend's 2 req/sec rate limit."""
+    global _RESEND_LAST_CALL_MONO
+    with _RESEND_API_LOCK:
+        now = time.monotonic()
+        wait = (_RESEND_LAST_CALL_MONO + float(min_interval)) - now
+        if wait > 0:
+            time.sleep(wait)
+        _RESEND_LAST_CALL_MONO = time.monotonic()
 
 
 def _inject_tracking_pixel(html_content, tracking_token):
     if not html_content or not tracking_token:
         return html_content
     pixel_url = f"https://dispatch.gachauffeurs.co.uk/api/email-track/{tracking_token}.gif"
-    img_tag = f'<img src="{pixel_url}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;opacity:0;overflow:hidden;">'
+    img_tag = f'<img src="{pixel_url}" width="1" height="1" alt="" style="display:block;width:1px;height:1px;border:0;">'
     lower = html_content.lower()
     idx = lower.rfind("</body>")
     if idx != -1:
@@ -1801,6 +1814,10 @@ def record_email_tracking_event(event_type, *, tracking_token=None, resend_email
         norm = "OPENED"
     elif ev in ("email.bounced", "bounced", "email.complained", "complained"):
         norm = "BOUNCED"
+    elif ev in ("email.failed", "failed", "email.suppressed", "suppressed", "email.canceled", "canceled"):
+        norm = "FAILED"
+    elif ev in ("email.delivery_delayed", "delivery_delayed"):
+        norm = "DELAYED"
     else:
         return None
 
@@ -1844,9 +1861,13 @@ def record_email_tracking_event(event_type, *, tracking_token=None, resend_email
             open_count = prev_opens + 1
             new_status = "OPENED"
             should_notify = True
-        elif norm == "BOUNCED":
-            new_status = "BOUNCED"
-            should_notify = prev_status != "BOUNCED"
+        elif norm in ("BOUNCED", "FAILED"):
+            new_status = norm
+            should_notify = prev_status != norm
+        elif norm == "DELAYED":
+            if prev_status not in ("DELIVERED", "OPENED", "BOUNCED", "FAILED"):
+                new_status = "DELAYED"
+                should_notify = prev_status != "DELAYED"
 
         conn.execute(
             """UPDATE email_tracking
@@ -1857,21 +1878,22 @@ def record_email_tracking_event(event_type, *, tracking_token=None, resend_email
         tok = item["tracking_token"]
         conn.execute(
             """UPDATE confirmations
-               SET status = CASE WHEN ? = 'OPENED' THEN 'OPENED' WHEN ? = 'BOUNCED' THEN 'FAILED' ELSE 'DELIVERED' END,
+               SET status = CASE WHEN ? = 'OPENED' THEN 'OPENED' WHEN ? IN ('BOUNCED', 'FAILED') THEN 'FAILED' WHEN ? = 'DELAYED' THEN 'SENT' ELSE 'DELIVERED' END,
                    delivered_at = COALESCE(delivered_at, ?),
                    opened_at = COALESCE(opened_at, ?),
                    open_count = ?
                WHERE tracking_token = ?""",
-            (new_status, new_status, delivered_at, opened_at, open_count, tok),
+            (new_status, new_status, new_status, delivered_at, opened_at, open_count, tok),
         )
         conn.execute(
             """UPDATE sent_emails
-               SET status = CASE WHEN ? = 'OPENED' THEN 'OPENED' WHEN ? = 'BOUNCED' THEN 'FAILED' ELSE 'DELIVERED' END,
+               SET status = CASE WHEN ? = 'OPENED' THEN 'OPENED' WHEN ? IN ('BOUNCED', 'FAILED') THEN 'FAILED' WHEN ? = 'DELAYED' THEN 'SENT' ELSE 'DELIVERED' END,
+                   detail = CASE WHEN ? = 'DELAYED' THEN 'Delivery delayed by recipient mail server (retrying)' WHEN ? = 'BOUNCED' THEN 'Email bounced or rejected by recipient mail server' WHEN ? = 'FAILED' THEN 'Email delivery failed at mail provider' ELSE detail END,
                    delivered_at = COALESCE(delivered_at, ?),
                    opened_at = COALESCE(opened_at, ?),
                    open_count = ?
                WHERE tracking_token = ?""",
-            (new_status, new_status, delivered_at, opened_at, open_count, tok),
+            (new_status, new_status, new_status, new_status, new_status, new_status, delivered_at, opened_at, open_count, tok),
         )
         conn.commit()
 
@@ -1891,8 +1913,18 @@ def record_email_tracking_event(event_type, *, tracking_token=None, resend_email
         "timestamp": now_ts,
     }
     if notify and should_notify:
-        kind_label = "Invoice" if payload["category"] == "INVOICE" else ("Arrival email" if payload["category"] == "ARRIVAL" else "Booking email")
-        verb = "opened" if norm == "OPENED" else ("delivered to" if norm == "DELIVERED" else "bounced for")
+        cat = payload["category"]
+        kind_label = (
+            "Invoice" if cat == "INVOICE"
+            else ("Arrival email" if cat == "ARRIVAL"
+                  else ("Chauffeur allocation email" if cat == "ALLOCATION" else "Booking email"))
+        )
+        verb = (
+            "opened" if norm == "OPENED"
+            else ("delivered to" if norm == "DELIVERED"
+                  else ("delayed for" if norm == "DELAYED"
+                        else ("failed for" if norm == "FAILED" else "bounced for")))
+        )
         msg = f"{kind_label} {payload['reference']} {verb} {payload['recipient']}"
         if norm == "OPENED" and open_count > 1:
             msg += f" ({open_count}x)"
@@ -1940,7 +1972,11 @@ def send_tracked_email(to_email, subject, html_content, text_content="", *, cate
     _EMAIL_TRACK_TLS.last_tracking = {"tracking_token": token, "resend_email_id": resend_id, "delivered_at": delivered_at}
     if ok and not resend_id:
         # SMTP confirmed delivery immediately
-        kind_label = "Invoice" if category == "INVOICE" else ("Arrival email" if category == "ARRIVAL" else "Booking email")
+        kind_label = (
+            "Invoice" if category == "INVOICE"
+            else ("Arrival email" if category == "ARRIVAL"
+                  else ("Chauffeur allocation email" if category == "ALLOCATION" else "Booking email"))
+        )
         broadcast_event("email_status_update", {
             "tracking_token": token, "category": category, "reference": str(reference or ""),
             "recipient": str(to_email or ""), "subject": str(subject or ""),
@@ -2013,6 +2049,18 @@ def list_active_queued_emails(conn):
     return out
 
 
+def recover_stuck_queued_emails():
+    """Reset any queued emails left in 'SENDING' if the server restarted mid-transmission."""
+    try:
+        with db.get_connection() as conn:
+            conn.execute(
+                "UPDATE queued_emails SET status = 'QUEUED' WHERE status = 'SENDING' AND sent_at IS NULL"
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
 def process_queued_emails_once():
     now = time.time()
     due_ids = []
@@ -2069,6 +2117,7 @@ def process_queued_emails_once():
         )
         track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
         now_str = datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M:%S")
+        row_status = ("SENT" if track_meta.get("resend_email_id") else "DELIVERED") if ok else "FAILED"
         with db.get_connection() as conn:
             conn.execute(
                 "UPDATE queued_emails SET status = ?, sent_at = ? WHERE id = ?",
@@ -2079,7 +2128,7 @@ def process_queued_emails_once():
                     """UPDATE confirmations
                        SET status = ?, tracking_token = ?, resend_email_id = ?, delivered_at = ?, sent_at = ?
                        WHERE id = ?""",
-                    ("DELIVERED" if ok else "FAILED", track_meta.get("tracking_token"),
+                    (row_status, track_meta.get("tracking_token"),
                      track_meta.get("resend_email_id"), track_meta.get("delivered_at"),
                      now_str, row_data["confirmation_id"]),
                 )
@@ -2088,7 +2137,7 @@ def process_queued_emails_once():
                     """UPDATE sent_emails
                        SET status = ?, detail = ?, tracking_token = ?, resend_email_id = ?, delivered_at = ?, sent_at = ?
                        WHERE id = ?""",
-                    ("DELIVERED" if ok else "FAILED", str(note or "")[:300],
+                    (row_status, str(note or "")[:300],
                      track_meta.get("tracking_token"), track_meta.get("resend_email_id"),
                      track_meta.get("delivered_at"), now_str, row_data["sent_email_id"]),
                 )
@@ -2098,6 +2147,21 @@ def process_queued_emails_once():
                     ("sent" if ok else "failed", row_data["invoice_id"]),
                 )
             conn.commit()
+        if not ok:
+            cat = row_data.get("category") or "EMAIL"
+            ref = row_data.get("reference") or ""
+            fail_msg = f"{cat.title()} email {ref} to {row_data['recipient']} failed: {str(note or 'Mail provider error')[:140]}"
+            try:
+                dispatch_push.notify(fail_msg)
+            except Exception:
+                pass
+            broadcast_event("email_status_update", {
+                "queue_id": qid, "category": cat, "reference": ref,
+                "recipient": row_data["recipient"], "subject": row_data["subject"],
+                "booking_id": row_data.get("booking_id"), "invoice_id": row_data.get("invoice_id"),
+                "event": "FAILED", "delivery_status": "FAILED", "detail": str(note or "")[:300],
+                "timestamp": now_str, "message": fail_msg,
+            })
         processed += 1
     return processed
 
@@ -2310,7 +2374,7 @@ def apply_parking_fee_update(conn, booking_id, parking_fee, *, actor_label, note
 
 
 def poll_resend_email_statuses():
-    """Check Resend API for delivery & open events on recent emails (no external webhook setup needed)."""
+    """Check Resend API for delivery & open events on recent emails (paced safely under Resend's 2 req/s limit)."""
     res_key = get_configured_resend_key()
     if not res_key:
         return
@@ -2320,14 +2384,16 @@ def poll_resend_email_statuses():
             """SELECT id, tracking_token, resend_email_id, delivery_status
                FROM email_tracking
                WHERE resend_email_id IS NOT NULL AND resend_email_id <> ''
-                 AND delivery_status IN ('SENT', 'DELIVERED')
+                 AND delivery_status IN ('SENT', 'DELAYED', 'DELIVERED')
                  AND sent_at >= ?
-               ORDER BY id DESC LIMIT 40""",
+               ORDER BY CASE WHEN delivery_status IN ('SENT', 'DELAYED') THEN 0 ELSE 1 END, id DESC
+               LIMIT 20""",
             (cutoff,),
         ).fetchall()
     for row in pending_rows:
         rid = row["resend_email_id"]
         try:
+            _wait_for_resend_slot(0.65)
             req = urllib.request.Request(
                 f"https://api.resend.com/emails/{urllib.parse.quote(rid, safe='')}",
                 headers={
@@ -2338,12 +2404,17 @@ def poll_resend_email_statuses():
             with urllib.request.urlopen(req, timeout=8, context=_get_ssl_context()) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             last_event = str(data.get("last_event") or "").strip().lower()
-            if last_event == "delivered" and row["delivery_status"] == "SENT":
+            if last_event == "delivered" and row["delivery_status"] in ("SENT", "DELAYED"):
                 record_email_tracking_event("delivered", tracking_token=row["tracking_token"])
             elif last_event == "opened" and row["delivery_status"] != "OPENED":
                 record_email_tracking_event("opened", tracking_token=row["tracking_token"])
-            elif last_event in ("bounced", "complained"):
+            elif last_event in ("bounced", "complained", "failed", "suppressed", "canceled", "delivery_delayed"):
                 record_email_tracking_event(last_event, tracking_token=row["tracking_token"])
+        except urllib.error.HTTPError as err:
+            if err.code == 429:
+                # Stop polling this cycle immediately so outbound emails never compete with status checks
+                break
+            continue
         except Exception:
             continue
 
@@ -2467,53 +2538,87 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
         for att in extra_attachments:
             all_attachments.append((att[0], att[1], att[2] if len(att) > 2 else "application/octet-stream"))
 
-    # 1. Resend API delivery if RESEND_API_KEY is configured
+    # 1. Resend API delivery if RESEND_API_KEY is configured (paced + automatic retry on 429/5xx)
     if res_key:
-        try:
-            req_data = {
-                "from": f"{COMPANY_NAME} <{from_addr}>",
-                "to": [to_email],
-                "subject": subject,
-                "html": html_content,
-                "text": text_content or ""
-            }
-            if bcc_addr:
-                req_data["bcc"] = [bcc_addr]
-            if reply_to:
-                req_data["reply_to"] = reply_to
-            if all_attachments:
-                req_data["attachments"] = [
-                    {"filename": fn, "content": base64.b64encode(raw).decode("ascii"), "content_type": mt}
-                    for fn, raw, mt in all_attachments
-                ]
-            req = urllib.request.Request(
-                "https://api.resend.com/emails",
-                data=json.dumps(req_data).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {res_key}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "GAChauffeurs-Dispatch/1.0 (+https://gachauffeurs.co.uk)"
-                }
-            )
-            with urllib.request.urlopen(req, timeout=12, context=_get_ssl_context()) as response:
-                if response.status in (200, 201):
+        req_data = {
+            "from": f"{COMPANY_NAME} <{from_addr}>",
+            "to": [to_email],
+            "subject": subject,
+            "html": html_content,
+            "text": text_content or ""
+        }
+        if bcc_addr:
+            req_data["bcc"] = [bcc_addr]
+        if reply_to:
+            req_data["reply_to"] = reply_to
+        if all_attachments:
+            req_data["attachments"] = [
+                {"filename": fn, "content": base64.b64encode(raw).decode("ascii"), "content_type": mt}
+                for fn, raw, mt in all_attachments
+            ]
+        encoded_body = json.dumps(req_data).encode("utf-8")
+        for attempt in range(3):
+            try:
+                _wait_for_resend_slot(0.6)
+                req = urllib.request.Request(
+                    "https://api.resend.com/emails",
+                    data=encoded_body,
+                    headers={
+                        "Authorization": f"Bearer {res_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "GAChauffeurs-Dispatch/1.0 (+https://gachauffeurs.co.uk)"
+                    }
+                )
+                with urllib.request.urlopen(req, timeout=15, context=_get_ssl_context()) as response:
+                    if response.status in (200, 201):
+                        try:
+                            resp_raw = response.read()
+                            if resp_raw:
+                                resp_json = json.loads(resp_raw.decode("utf-8"))
+                                if isinstance(resp_json, dict) and resp_json.get("id"):
+                                    _EMAIL_TRACK_TLS.last_resend_id = str(resp_json["id"])
+                        except Exception:
+                            pass
+                        return True, "Delivered via Resend API"
+            except urllib.error.HTTPError as e:
+                err_detail = ""
+                try:
+                    raw_err = e.read().decode("utf-8", errors="replace").strip()
+                    if raw_err:
+                        try:
+                            parsed_err = json.loads(raw_err)
+                            err_detail = parsed_err.get("message") or parsed_err.get("name") or raw_err
+                        except Exception:
+                            err_detail = raw_err
+                except Exception:
+                    err_detail = ""
+                last_error = f"Resend HTTP {e.code}: {err_detail or e.reason}"
+                sys.stderr.write(f"[Resend Error] Attempt {attempt + 1}/3 failed to send email to {to_email}: {last_error}\n")
+                if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    retry_after = 0.0
                     try:
-                        resp_raw = response.read()
-                        if resp_raw:
-                            resp_json = json.loads(resp_raw.decode("utf-8"))
-                            if isinstance(resp_json, dict) and resp_json.get("id"):
-                                _EMAIL_TRACK_TLS.last_resend_id = str(resp_json["id"])
+                        retry_after = float(e.headers.get("Retry-After") or 0)
                     except Exception:
-                        pass
-                    return True, "Delivered via Resend API"
-        except Exception as e:
-            last_error = f"Resend error: {e}"
-            sys.stderr.write(f"[Resend Error] Failed to send email to {to_email}: {e}\n")
+                        retry_after = 0.0
+                    time.sleep(min(max(retry_after, 1.2 * (attempt + 1)), 5.0))
+                    continue
+                break
+            except Exception as e:
+                last_error = f"Resend error: {e}"
+                sys.stderr.write(f"[Resend Error] Attempt {attempt + 1}/3 failed to send email to {to_email}: {e}\n")
+                if attempt < 2:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                break
 
-    # 2. SMTP delivery if SMTP_HOST and SMTP_USER are configured
-    smtp_host = os.environ.get("SMTP_HOST", SMTP_HOST).strip()
-    smtp_user = os.environ.get("SMTP_USER", SMTP_USER).strip()
-    smtp_pass = os.environ.get("SMTP_PASS", SMTP_PASS).strip()
+    # 2. SMTP delivery if SMTP_HOST and SMTP_USER are configured (env or DB settings)
+    smtp_host = (os.environ.get("SMTP_HOST", SMTP_HOST).strip() or db.get_setting("smtp_host", "")).strip()
+    smtp_user = (os.environ.get("SMTP_USER", SMTP_USER).strip() or db.get_setting("smtp_user", "")).strip()
+    smtp_pass = (os.environ.get("SMTP_PASS", SMTP_PASS).strip() or db.get_setting("smtp_pass", "")).strip()
+    try:
+        smtp_port = int((os.environ.get("SMTP_PORT", str(SMTP_PORT)).strip() or db.get_setting("smtp_port", "587")).strip() or 587)
+    except ValueError:
+        smtp_port = SMTP_PORT
     if smtp_host and smtp_user and smtp_pass:
         try:
             alternatives = MIMEMultipart("alternative")
@@ -2537,7 +2642,7 @@ def send_smtp_email(to_email, subject, html_content, text_content="", reply_to=N
                 alternatives.attach(MIMEText(html_content, "html", "utf-8"))
 
             recipients = [to_email] + ([bcc_addr] if bcc_addr else [])
-            server = smtplib.SMTP(smtp_host, SMTP_PORT, timeout=10)
+            server = smtplib.SMTP(smtp_host, smtp_port, timeout=10)
             server.starttls()
             server.login(smtp_user, smtp_pass)
             server.sendmail(from_addr, recipients, msg.as_string())
@@ -4511,6 +4616,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                             inv["client_email"], subj, body, plain,
                             category="INVOICE", reference=inv_code, booking_id=irow["booking_id"],
                             invoice_id=invoice_id, sent_email_id=se_id,
+                            reply_to=archive_bcc,
                             pdf_attachment=attachment, archive_bcc=archive_bcc,
                         )
                         self.send_json({"success": True, "queued": True, **qmeta, "recipient": inv["client_email"], "reference": inv_code})
@@ -4519,6 +4625,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                         return send_tracked_email(
                             to_email, subject, body, plain,
                             category="INVOICE", reference=inv_code, invoice_id=invoice_id,
+                            reply_to=archive_bcc,
                             pdf_attachment=pdf_attachment, archive_bcc=archive_bcc,
                         )
                     sent, message = dispatch_invoices.deliver(
@@ -5241,7 +5348,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
         filename_reference = re.sub(r"[^a-zA-Z0-9-]", "", reference) or "GA"
         return f"{filename_reference}-confirmation.pdf", body
 
-    def send_customer_confirmation(self, conn, booking_id, recipient, subject, markup, text):
+    def send_customer_confirmation(self, conn, booking_id, recipient, subject, markup, text, *, category="CONFIRMATION"):
         try:
             attachment = self.booking_pdf_attachment(conn, booking_id)
         except (LookupError, OSError, ValueError) as error:
@@ -5253,9 +5360,11 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 ref = row["confirmation_code"] or ""
         except Exception:
             pass
+        reply_addr = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
         return send_tracked_email(
             recipient, subject, markup, text,
-            category="CONFIRMATION", reference=ref, booking_id=booking_id,
+            category=category, reference=ref, booking_id=booking_id,
+            reply_to=reply_addr,
             pdf_attachment=attachment,
         )
 
@@ -5977,8 +6086,8 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
         if send_confirmation:
             send_smtp_email(owner_inbox, owner_subject, owner_html, owner_text, reply_to=payload["customer_email"])
             cnf_email_id = f"CNF-{random.randint(1000, 9999)}"
-            email_status = "DELIVERED" if send_success else "FAILED"
             track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+            email_status = ("SENT" if track_meta.get("resend_email_id") else "DELIVERED") if send_success else "FAILED"
 
             cursor.execute("""
             INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
@@ -6165,27 +6274,121 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
                             status = ?, updated_at = ? WHERE id = ?
         """, (chauffeur_id, chauffeur["vehicle_model"], chauffeur["license_plate"], booking_status, now_str, booking_id))
 
-        # Only Booking Confirmation and Chauffeur Arrival notifications are sent to the booker.
-        # Do not send separate Chauffeur Assigned / Chauffeur Update emails automatically on allocation.
         self.log_booking_action(conn, booking_id, chauffeur_id, "CHAUFFEUR_ALLOCATED", "Dispatch account",
                                 f"Chauffeur allocated: {chauffeur['name']} · {chauffeur['vehicle_model']} ({chauffeur['license_plate']})")
 
         conn.commit()
         conn.close()
 
+        # Send Chauffeur Assigned / Chauffeur Update email with driver & vehicle details when enabled
+        allocation_email_sent = False
+        allocation_email_note = ""
+        explicit_send = payload.get("send_allocation_email")
+        if explicit_send is None:
+            should_send_alloc = bool(booking.get("send_booking_confirmation", 1))
+        else:
+            should_send_alloc = bool(explicit_send)
+        changed_assignment = (
+            booking.get("chauffeur_id") != chauffeur_id
+            or (booking.get("assigned_vehicle_plate") or "") != (chauffeur.get("license_plate") or "")
+            or explicit_send is True
+        )
+        cust_email = str(booking.get("customer_email") or "").strip()
+        if should_send_alloc and changed_assignment and cust_email and "@" in cust_email:
+            email_subject = (
+                f"Chauffeur Update: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
+                if reassigned
+                else f"Chauffeur Assigned: {chauffeur_first_name(chauffeur)} - {booking['confirmation_code']}"
+            )
+            html_email = build_luxury_email_html(
+                stops=journey_stops.load(booking.get("stops")),
+                hours_booked=booking.get("hours_booked", 0),
+                booking_ref=booking["confirmation_code"],
+                customer_name=booking["customer_name"],
+                pickup_addr=booking["pickup_address"],
+                dropoff_addr=booking["dropoff_address"],
+                pickup_dt=booking["pickup_datetime"],
+                vehicle_tier=booking["vehicle_class"],
+                net_fare=booking.get("fare_amount", 165.0),
+                vat_amt=booking.get("vat_amount"),
+                total_fare=booking.get("total_fare"),
+                service_type=booking.get("service_type", "Airport Transfer"),
+                passengers=booking.get("passenger_count", 1),
+                large_cases=booking.get("large_cases", 0),
+                medium_cases=booking.get("medium_cases", 0),
+                hand_luggage=booking.get("hand_luggage", 0),
+                chauffeur=chauffeur,
+                flight=booking.get("flight_number"),
+                parking_fee=booking.get("parking_fee", 0),
+                dropoff_fee=booking.get("dropoff_fee", 0),
+                congestion_charge=booking.get("congestion_charge", 0),
+                card_brand=booking.get("card_brand"),
+                card_last4=booking.get("card_last4"),
+                card_auth_code=booking.get("card_auth_code"),
+                duration_min=booking.get("estimated_duration_min", 0),
+                distance_mi=booking.get("estimated_distance_mi", 0.0),
+                special_requests=booking.get("special_requests", ""),
+                customer_phone=booking.get("customer_phone", ""),
+                customer_email=cust_email,
+                payment_status=booking.get("payment_status"),
+                chauffeur_changed=reassigned,
+            )
+            plain_text_email = build_luxury_email_text(
+                stops=journey_stops.load(booking.get("stops")),
+                hours_booked=booking.get("hours_booked", 0),
+                service_type=booking.get("service_type", "Airport Transfer"),
+                booking_ref=booking["confirmation_code"],
+                customer_name=booking["customer_name"],
+                pickup_addr=booking["pickup_address"],
+                dropoff_addr=booking["dropoff_address"],
+                pickup_dt=booking["pickup_datetime"],
+                vehicle_name=booking["vehicle_class"],
+                net_fare=booking.get("fare_amount"),
+                vat_amt=booking.get("vat_amount"),
+                total_fare=booking.get("total_fare"),
+                chauffeur=chauffeur,
+                flight=booking.get("flight_number"),
+                special_requests=booking.get("special_requests", ""),
+                parking_fee=booking.get("parking_fee"),
+                dropoff_fee=booking.get("dropoff_fee"),
+                congestion_charge=booking.get("congestion_charge"),
+                customer_email=cust_email,
+                chauffeur_changed=reassigned,
+            )
+            with db.get_connection() as econn:
+                send_ok, allocation_email_note = self.send_customer_confirmation(
+                    econn, booking_id, cust_email, email_subject, html_email, plain_text_email,
+                    category="ALLOCATION",
+                )
+                allocation_email_sent = bool(send_ok)
+                track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+                alloc_status = ("SENT" if track_meta.get("resend_email_id") else "DELIVERED") if send_ok else "FAILED"
+                econn.execute("""
+                    INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
+                    VALUES (?, ?, 'EMAIL', ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    f"CNF-{uuid.uuid4().hex[:10]}", booking_id, cust_email, email_subject, plain_text_email,
+                    alloc_status, now_str,
+                    track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at"),
+                ))
+                econn.commit()
+
         broadcast_event("chauffeur_allocated", {
             "booking_id": booking_id,
             "chauffeur_id": chauffeur_id,
             "chauffeur_name": chauffeur["name"],
             "old_chauffeur_id": booking["chauffeur_id"] if booking["chauffeur_id"] != chauffeur_id else None,
-            "status": booking_status
+            "status": booking_status,
+            "allocation_email_sent": allocation_email_sent,
         })
 
         self.send_json({
             "success": True,
             "booking_id": booking_id,
             "chauffeur": chauffeur,
-            "status": booking_status
+            "status": booking_status,
+            "allocation_email_sent": allocation_email_sent,
+            "allocation_email_note": allocation_email_note,
         })
 
     def log_booking_action(self, conn, booking_id, chauffeur_id, action, actor, details, *, lat=None, lng=None, pickup_dist_mi=None, dropoff_dist_mi=None):
@@ -6537,10 +6740,11 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
 
         ok, note = self.send_customer_confirmation(conn, real_id, recipient, subject, html_body, text_body)
         track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+        cnf_status = ("SENT" if track_meta.get("resend_email_id") else "DELIVERED") if ok else "FAILED"
         cursor.execute("""
             INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
             VALUES (?, ?, 'EMAIL', ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (cnf_id, real_id, recipient, subject, text_body, "DELIVERED" if ok else "FAILED", now_str,
+        """, (cnf_id, real_id, recipient, subject, text_body, cnf_status, now_str,
               track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at")))
         conn.commit()
         conn.close()
@@ -8159,19 +8363,22 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
         arrival_sent = False
         if arrival_email:
             arr_subj, arr_html, arr_text = arrival_email
+            reply_addr = (os.environ.get("FROM_EMAIL", FROM_EMAIL).strip() or db.get_setting("from_email", "")).strip() or "enquiries@gachauffeurs.co.uk"
             ok_arr, _ = send_tracked_email(
                 booking["customer_email"], arr_subj, arr_html, arr_text,
                 category="ARRIVAL", reference=booking.get("confirmation_code") or "", booking_id=booking_id,
+                reply_to=reply_addr,
             )
             arrival_sent = bool(ok_arr)
             track_meta = getattr(_EMAIL_TRACK_TLS, "last_tracking", None) or {}
+            arr_status = ("SENT" if track_meta.get("resend_email_id") else "DELIVERED") if ok_arr else "FAILED"
             with db.get_connection() as aconn:
                 aconn.execute("""
                     INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at, tracking_token, resend_email_id, delivered_at)
                     VALUES (?, ?, 'EMAIL', ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     f"CNF-{uuid.uuid4().hex[:10]}", booking_id, booking["customer_email"], arr_subj, arr_text,
-                    "DELIVERED" if ok_arr else "FAILED", now_str,
+                    arr_status, now_str,
                     track_meta.get("tracking_token"), track_meta.get("resend_email_id"), track_meta.get("delivered_at"),
                 ))
                 aconn.commit()
@@ -9675,6 +9882,8 @@ def run_server(port=PORT):
             time.sleep(60)
 
     threading.Thread(target=monitor_email_delivery_status, daemon=True).start()
+
+    recover_stuck_queued_emails()
 
     def process_queued_emails_worker():
         while True:

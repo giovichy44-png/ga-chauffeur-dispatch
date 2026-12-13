@@ -868,20 +868,23 @@ class DispatchBookingChanges(unittest.TestCase):
                         )
                         conn.commit()
 
-                    # 2. Allocating chauffeur should NOT send a booker email
+                    # 2. Allocating chauffeur sends Chauffeur Assigned driver details email when confirmations are enabled
                     h_alloc = make_handler()
                     h_alloc.handle_allocate_chauffeur("BK-EXTRA1", {"chauffeur_id": "GA-CHF-01"})
-                    self.assertTrue(h_alloc.send_json.call_args.args[0].get("success"))
-                    self.assertEqual(len(sent_calls), 0, "Allocation must not email the booker")
+                    alloc_resp = h_alloc.send_json.call_args.args[0]
+                    self.assertTrue(alloc_resp.get("success"))
+                    self.assertTrue(alloc_resp.get("allocation_email_sent"))
+                    self.assertEqual(len(sent_calls), 1, "Allocation should email chauffeur details to booker")
+                    self.assertIn("chauffeur assigned", sent_calls[0]["subject"].lower())
 
                     # 3. ARRIVED should send arrival notification email when send_arrival_notification=1
                     h_arr = make_handler()
                     h_arr.handle_live_action("BK-EXTRA1", {"action": "ARRIVED"})
                     arr_body = h_arr.send_json.call_args.args[0]
                     self.assertTrue(arr_body.get("arrival_email_sent"))
-                    self.assertEqual(len(sent_calls), 1)
-                    self.assertIn("arrived", sent_calls[0]["subject"].lower())
-                    self.assertIn("/api/email-track/", sent_calls[0]["html"])
+                    self.assertEqual(len(sent_calls), 2)
+                    self.assertIn("arrived", sent_calls[1]["subject"].lower())
+                    self.assertIn("/api/email-track/", sent_calls[1]["html"])
 
                     # 4. Verify open tracking pixel & Resend delivery event
                     with db.get_connection() as conn:
@@ -1115,3 +1118,127 @@ class DispatchBookingChanges(unittest.TestCase):
                         self.assertEqual(st_paid, "PARTIALLY_REFUNDED")
                         self.assertIn("£120.00", note_paid)
                         self.assertEqual(mock_stripe.call_args_list[1].kwargs["data"]["amount"], "12000")
+
+    def test_email_reliability_allocation_retries_and_queue_recovery(self):
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+
+        # 1. Invoice HTML email wraps cleanly in <!doctype html>...</body>
+        html_inv, plain_inv = dispatch_invoices.format_email_message("Ernest & Sons")
+        self.assertIn("<!doctype html>", html_inv.lower())
+        self.assertIn("</body>", html_inv.lower())
+        self.assertIn("Dear Ernest & Sons", plain_inv)
+
+        # 2. Resend HTTP 429 retries automatically and captures JSON error body on fatal 422
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return json.dumps({"id": "re_retry_ok_1"}).encode("utf-8")
+
+        rate_limit_err = urllib.error.HTTPError(
+            "https://api.resend.com/emails", 429, "Too Many Requests",
+            {"Retry-After": "0"}, io.BytesIO(b'{"message":"Too many requests"}')
+        )
+        with patch.object(server, "get_configured_resend_key", return_value="re_test_key"), \
+             patch.object(server, "_wait_for_resend_slot"), \
+             patch.object(server.time, "sleep"), \
+             patch.object(urllib.request, "urlopen", side_effect=[rate_limit_err, _FakeResp()]) as mock_open:
+            ok, note = server.send_smtp_email("info@ernest-sons.com", "Invoice", html_inv, plain_inv)
+            self.assertTrue(ok, note)
+            self.assertEqual(mock_open.call_count, 2)
+            self.assertEqual(getattr(server._EMAIL_TRACK_TLS, "last_resend_id", None), "re_retry_ok_1")
+
+        fatal_err = urllib.error.HTTPError(
+            "https://api.resend.com/emails", 422, "Unprocessable Entity",
+            {}, io.BytesIO(b'{"message":"Domain not verified for sender"}')
+        )
+        with patch.object(server, "get_configured_resend_key", return_value="re_test_key"), \
+             patch.object(server, "_wait_for_resend_slot"), \
+             patch.object(server, "SMTP_HOST", ""), \
+             patch.dict(os.environ, {"SMTP_HOST": "", "SMTP_USER": "", "SMTP_PASS": ""}), \
+             patch.object(db, "get_setting", return_value=""), \
+             patch.object(urllib.request, "urlopen", side_effect=fatal_err):
+            ok, note = server.send_smtp_email("info@ernest-sons.com", "Invoice", html_inv, plain_inv)
+            self.assertFalse(ok)
+            self.assertIn("Domain not verified for sender", note)
+
+        # 3. Queue recovery resets stuck SENDING rows & processes them with accurate SENT status
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "dispatch.db"
+            with patch.object(db, "DB_FILE", str(db_path)):
+                db.init_db()
+                db.seed_data()
+                with db.get_connection() as conn:
+                    se_id = conn.execute(
+                        """INSERT INTO sent_emails(category, reference, invoice_id, booking_id, recipient, subject, status, detail, sent_at)
+                           VALUES ('INVOICE', 'GA-INV-0099', NULL, NULL, 'info@ernest-sons.com', 'GA Chauffeurs invoice GA-INV-0099', 'QUEUED', 'Queued', '2026-12-13 10:00:00')"""
+                    ).lastrowid
+                    conn.execute(
+                        """INSERT INTO queued_emails(id, category, reference, sent_email_id, recipient, subject, html_content, text_content, status, created_at, send_after)
+                           VALUES ('QEM-STUCK1', 'INVOICE', 'GA-INV-0099', ?, 'info@ernest-sons.com', 'GA Chauffeurs invoice GA-INV-0099', '<p>Hi</p>', 'Hi', 'SENDING', '2026-12-13 10:00:00', 1.0)""",
+                        (se_id,),
+                    )
+                    conn.commit()
+
+                server.recover_stuck_queued_emails()
+                with db.get_connection() as conn:
+                    st = conn.execute("SELECT status FROM queued_emails WHERE id='QEM-STUCK1'").fetchone()["status"]
+                    self.assertEqual(st, "QUEUED")
+
+                def fake_resend(to_email, subject, html_content, text_content="", reply_to=None, *, pdf_attachment=None, extra_attachments=None, bcc=None):
+                    server._EMAIL_TRACK_TLS.last_resend_id = "re_q_99"
+                    return True, "Delivered via Resend API"
+
+                with patch.object(server, "send_smtp_email", side_effect=fake_resend), \
+                     patch.object(server, "broadcast_event"):
+                    processed = server.process_queued_emails_once()
+                    self.assertEqual(processed, 1)
+
+                with db.get_connection() as conn:
+                    se_row = conn.execute("SELECT status, tracking_token, resend_email_id FROM sent_emails WHERE id=?", (se_id,)).fetchone()
+                    self.assertEqual(se_row["status"], "SENT")
+                    self.assertEqual(se_row["resend_email_id"], "re_q_99")
+                    tok = se_row["tracking_token"]
+
+                # Delivery delayed & failed tracking events update DB cleanly
+                ev_delay = server.record_email_tracking_event("delivery_delayed", tracking_token=tok, notify=False)
+                self.assertEqual(ev_delay["delivery_status"], "DELAYED")
+                ev_fail = server.record_email_tracking_event("email.failed", tracking_token=tok, notify=False)
+                self.assertEqual(ev_fail["delivery_status"], "FAILED")
+                with db.get_connection() as conn:
+                    se_after = conn.execute("SELECT status, detail FROM sent_emails WHERE id=?", (se_id,)).fetchone()
+                    self.assertEqual(se_after["status"], "FAILED")
+                    self.assertIn("failed", se_after["detail"].lower())
+
+                # 4. Chauffeur allocation skips email when send_allocation_email=False
+                handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_allocate_chauffeur"))
+                h = handler_cls.__new__(handler_cls)
+                h.headers = {}
+                h.client_address = ("127.0.0.1", 0)
+                h.send_json = Mock()
+                with db.get_connection() as conn:
+                    conn.execute(
+                        """INSERT INTO bookings (
+                            id, confirmation_code, customer_name, customer_phone, customer_email,
+                            service_type, pickup_address, pickup_lat, pickup_lng,
+                            dropoff_address, dropoff_lat, dropoff_lng, pickup_datetime,
+                            vehicle_class, fare_amount, vat_amount, total_fare,
+                            status, send_booking_confirmation, created_at, updated_at
+                        ) VALUES (
+                            'BK-ALLOC-OPT', 'GA-OPT1', 'Client', '+447700900099', 'info@ernest-sons.com',
+                            'Airport arrival', 'Heathrow T5', 51.47, -0.45,
+                            'Mayfair, London', 51.51, -0.15, '2026-12-15 10:00',
+                            'mercedes_s_class', 165.0, 33.0, 198.0,
+                            'CONFIRMED', 1, '2026-12-13 10:00:00', '2026-12-13 10:00:00'
+                        )"""
+                    )
+                    conn.commit()
+                with patch.object(server, "send_smtp_email") as mock_send, \
+                     patch.object(server, "broadcast_event"):
+                    h.handle_allocate_chauffeur("BK-ALLOC-OPT", {"chauffeur_id": "GA-CHF-01", "send_allocation_email": False})
+                    self.assertTrue(h.send_json.call_args.args[0]["success"])
+                    self.assertFalse(h.send_json.call_args.args[0]["allocation_email_sent"])
+                    mock_send.assert_not_called()

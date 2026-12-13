@@ -776,7 +776,19 @@ def format_email_message(client_name, custom_body="", default_signature=""):
         sig = str(default_signature or "").strip() or "Best regards,\nGA Chauffeur Services"
         plain = f"Dear {name},\n\nPlease find attached your invoice for chauffeur services.\n\n{sig}"
     paragraphs = [p.strip() for p in re.split(r"\r?\n\s*\r?\n", plain) if p.strip()]
-    html_body = "".join("<p>" + escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs)
+    inner = "".join(
+        '<p style="margin:0 0 14px;line-height:1.55;">' + escape(p).replace("\n", "<br>") + "</p>"
+        for p in paragraphs
+    )
+    html_body = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>GA Chauffeur Services Invoice</title></head>"
+        '<body style="margin:0;padding:20px;background:#f7f7f5;color:#17211c;font:15px/1.55 Arial,Helvetica,sans-serif;">'
+        '<div style="max-width:580px;margin:0 auto;background:#ffffff;border:1px solid #e2e4df;border-radius:6px;padding:24px;">'
+        f"{inner}"
+        "</div></body></html>"
+    )
     return html_body, plain
 
 
