@@ -27,3 +27,13 @@ services:
         sync: false
       - key: SMTP_PASS
         sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_ARRIVAL_TEMPLATE
+        value: chauffeur_arrived
+      - key: WHATSAPP_TEMPLATE_LANG
+        value: en_GB
+      - key: WHATSAPP_SEND_MODE
+        value: template

@@ -55,6 +55,7 @@ import dispatch_reports
 import extra_stops_pricing
 import quote_service
 import flight_monitor
+import whatsapp_notify
 from prepared_pricing.zone_quote import QuoteUnavailable
 
 PORT = 8080
@@ -3551,6 +3552,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
             or path.startswith("/api/dispatch/users")
             or path.startswith("/api/dispatch/audit-logs")
             or path == "/api/dispatch/backup"
+            or path == "/api/settings/whatsapp"
         )
         if admin_only_get and not is_admin_request(self.headers, query):
             if path.startswith("/api/"):
@@ -3559,6 +3561,18 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 self.send_response(302)
                 self.send_header("Location", "/?admin_required=1")
                 self.end_headers()
+            return
+
+        if path == "/api/settings/whatsapp":
+            cfg = whatsapp_notify.get_config(db.get_setting)
+            self.send_json({
+                "configured": bool(cfg["access_token"] and cfg["phone_number_id"]),
+                "phone_number_id": cfg["phone_number_id"],
+                "template_name": cfg["template_name"],
+                "template_lang": cfg["template_lang"],
+                "api_version": cfg["api_version"],
+                "send_mode": cfg["send_mode"],
+            }, cache_control="no-store")
             return
 
         if path == "/api/dispatch/users":
@@ -4870,6 +4884,13 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/settings/email":
             self.handle_update_email_settings(payload)
+            return
+
+        if path == "/api/settings/whatsapp":
+            if not is_admin_request(self.headers):
+                self.send_json({"error": "Admin login required for WhatsApp settings."}, 403)
+                return
+            self.handle_update_whatsapp_settings(payload)
             return
 
         if path == "/api/settings/invoice2go":
@@ -8286,11 +8307,22 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             except Exception:
                 pass
 
-        # Send Chauffeur Arrival Notification email ONLY if ticked/enabled on this booking
+        # Send Chauffeur Arrival Notification (Email + WhatsApp) ONLY if ticked/enabled on this booking
+        arrival_whatsapp_ctx = None
         if action == "ARRIVED" and chauffeur and booking.get("send_arrival_notification", 1):
             cust_email = str(booking.get("customer_email") or "").strip()
             if cust_email and "@" in cust_email:
                 arrival_email = build_arrival_email(booking, chauffeur)
+            veh_info = confirmation_vehicle(chauffeur, booking["vehicle_class"])
+            pickup_time_str, _ = format_pickup_and_dropoff_times(booking["pickup_datetime"])
+            arrival_whatsapp_ctx = {
+                "booking": booking,
+                "chauffeur": chauffeur,
+                "vehicle_name": veh_info["name"],
+                "pickup_address": confirmation_pickup(booking["pickup_address"]),
+                "pickup_time": pickup_time_str,
+                "nameboard": requested_nameboard(booking),
+            }
 
         invoice = None
         pending_extra_charge = None
@@ -8383,7 +8415,71 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
                 ))
                 aconn.commit()
 
-        result = {"success": True, "action": action, "booking_status": new_booking_status, "details": details, "arrival_email_sent": arrival_sent}
+        arrival_whatsapp = {
+            "configured": whatsapp_notify.is_configured(db.get_setting),
+            "sent": False,
+            "status": "skipped",
+            "note": "",
+            "message_id": None,
+            "recipient": booking.get("customer_phone") or "",
+            "wa_url": "",
+            "text": "",
+        }
+        if arrival_whatsapp_ctx:
+            arrival_whatsapp = whatsapp_notify.send_arrival_whatsapp(
+                arrival_whatsapp_ctx["booking"],
+                arrival_whatsapp_ctx["chauffeur"],
+                vehicle_name=arrival_whatsapp_ctx["vehicle_name"],
+                pickup_address=arrival_whatsapp_ctx["pickup_address"],
+                pickup_time=arrival_whatsapp_ctx["pickup_time"],
+                nameboard=arrival_whatsapp_ctx["nameboard"],
+                db_getter=db.get_setting,
+                ssl_context=_get_ssl_context(),
+            )
+            if arrival_whatsapp.get("configured") and arrival_whatsapp.get("status") in ("sent", "failed"):
+                wa_ref = booking.get("confirmation_code") or booking_id
+                wa_subj = f"WhatsApp Arrival · {wa_ref}"
+                wa_status = "DELIVERED" if arrival_whatsapp["sent"] else "FAILED"
+                wa_note = str(arrival_whatsapp.get("note") or "")[:300]
+                if arrival_whatsapp.get("message_id"):
+                    wa_note = f"{wa_note} (ID: {arrival_whatsapp['message_id']})"[:300]
+                with db.get_connection() as wconn:
+                    wconn.execute("""
+                        INSERT INTO confirmations (id, booking_id, channel, recipient, subject, content, status, sent_at)
+                        VALUES (?, ?, 'WHATSAPP', ?, ?, ?, ?, ?)
+                    """, (
+                        f"CNF-{uuid.uuid4().hex[:10]}", booking_id,
+                        arrival_whatsapp.get("recipient") or booking.get("customer_phone") or "",
+                        wa_subj, arrival_whatsapp.get("text") or "", wa_status, now_str,
+                    ))
+                    wconn.execute("""
+                        INSERT INTO sent_emails (category, reference, booking_id, recipient, subject, status, detail, sent_at, delivered_at)
+                        VALUES ('WHATSAPP', ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        wa_ref, booking_id,
+                        arrival_whatsapp.get("recipient") or booking.get("customer_phone") or "",
+                        wa_subj, wa_status, wa_note, now_str,
+                        now_str if arrival_whatsapp["sent"] else None,
+                    ))
+                    wconn.commit()
+                if not arrival_whatsapp["sent"]:
+                    try:
+                        dispatch_push.notify(f"WhatsApp arrival {wa_ref} failed: {wa_note[:120]}")
+                    except Exception:
+                        pass
+
+        result = {
+            "success": True,
+            "action": action,
+            "booking_status": new_booking_status,
+            "details": details,
+            "arrival_email_sent": arrival_sent,
+            "arrival_whatsapp_sent": bool(arrival_whatsapp.get("sent")),
+            "arrival_whatsapp_status": arrival_whatsapp.get("status") or "skipped",
+            "arrival_whatsapp_note": arrival_whatsapp.get("note") or "",
+            "arrival_whatsapp_url": arrival_whatsapp.get("wa_url") or "",
+            "arrival_whatsapp_phone": arrival_whatsapp.get("recipient") or "",
+        }
         if pending_extra_charge:
             result["pending_extra_charge"] = pending_extra_charge
             dispatch_push.notify(
@@ -9717,6 +9813,46 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             ok, msg = send_smtp_email(test_to, f"Email Delivery Verified | {COMPANY_NAME}", "<p>Outbound confirmation emails are active.</p>", "Outbound confirmation emails are active.")
             test_result = {"ok": ok, "message": msg}
         self.send_json({"ok": True, "configured": is_email_delivery_configured(), "test": test_result})
+
+    def handle_update_whatsapp_settings(self, payload):
+        mapping = {
+            "access_token": "whatsapp_access_token",
+            "phone_number_id": "whatsapp_phone_number_id",
+            "template_name": "whatsapp_arrival_template",
+            "template_lang": "whatsapp_template_lang",
+            "api_version": "whatsapp_api_version",
+            "send_mode": "whatsapp_send_mode",
+        }
+        for field, key in mapping.items():
+            val = str((payload or {}).get(field) or "").strip()
+            if val:
+                db.set_setting(key, val)
+        test_to = str((payload or {}).get("test_to") or "").strip()
+        test_result = None
+        if test_to:
+            sample_booking = {
+                "confirmation_code": "GA-TEST",
+                "customer_name": "Valued Client",
+                "customer_phone": test_to,
+                "pickup_address": "Heathrow Airport Terminal 5",
+                "pickup_datetime": datetime.now(ZoneInfo("Europe/London")).strftime("%Y-%m-%d %H:%M"),
+                "vehicle_class": "mercedes_s_class",
+            }
+            sample_chauffeur = {
+                "name": "George",
+                "vehicle_model": "Mercedes-Benz S-Class",
+                "license_plate": "HN76 GYG",
+                "phone": COMPANY_PHONE,
+            }
+            res = whatsapp_notify.send_arrival_whatsapp(
+                sample_booking, sample_chauffeur,
+                vehicle_name="Mercedes-Benz S-Class",
+                pickup_address="Heathrow Airport Terminal 5",
+                db_getter=db.get_setting,
+                ssl_context=_get_ssl_context(),
+            )
+            test_result = {"ok": res["sent"], "status": res["status"], "message": res["note"], "message_id": res["message_id"]}
+        self.send_json({"ok": True, "configured": whatsapp_notify.is_configured(db.get_setting), "test": test_result})
 
     def handle_get_action_logs(self):
         conn = db.get_connection()

@@ -1242,3 +1242,140 @@ class DispatchBookingChanges(unittest.TestCase):
                     self.assertTrue(h.send_json.call_args.args[0]["success"])
                     self.assertFalse(h.send_json.call_args.args[0]["allocation_email_sent"])
                     mock_send.assert_not_called()
+
+    def test_whatsapp_arrival_cloud_api_and_fallback(self):
+        import io
+        import json
+        import urllib.error
+        import urllib.request
+        import whatsapp_notify
+
+        # 1. Phone normalization & Meta template param sanitization
+        self.assertEqual(whatsapp_notify.normalize_whatsapp_phone("07886 622 082"), "447886622082")
+        self.assertEqual(whatsapp_notify.normalize_whatsapp_phone("+44 (0)7886-622082"), "447886622082")
+        self.assertEqual(whatsapp_notify.normalize_whatsapp_phone("0041 22 555 1234"), "41225551234")
+        self.assertEqual(whatsapp_notify.normalize_whatsapp_phone(""), "")
+        self.assertEqual(whatsapp_notify.sanitize_template_param("Line 1\n\t   Line 2"), "Line 1 Line 2")
+        sample_wa = whatsapp_notify.build_arrival_whatsapp(
+            {"confirmation_code": "GA-WA01", "customer_name": "Alex Client", "customer_phone": "07700 900123", "pickup_address": "Heathrow T5"},
+            {"name": "George", "vehicle_model": "Mercedes-Benz S-Class", "license_plate": "HN76 GYG", "phone": "+44 7886 622082"},
+        )
+        self.assertIn("Your GA Chauffeur has arrived for booking GA-WA01.", sample_wa["text"])
+        self.assertNotIn("services driver", sample_wa["text"].lower())
+        self.assertIn("Please contact us should you require any further assistance.", sample_wa["text"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "dispatch.db"
+            with patch.object(db, "DB_FILE", str(db_path)):
+                db.init_db()
+                db.seed_data()
+                with db.get_connection() as conn:
+                    conn.execute(
+                        """INSERT INTO bookings (
+                            id, confirmation_code, customer_name, customer_phone, customer_email,
+                            service_type, pickup_address, pickup_lat, pickup_lng,
+                            dropoff_address, dropoff_lat, dropoff_lng, pickup_datetime,
+                            vehicle_class, fare_amount, vat_amount, total_fare,
+                            status, chauffeur_id, send_booking_confirmation, send_arrival_notification, created_at, updated_at
+                        ) VALUES (
+                            'BK-WA1', 'GA-WA01', 'Alex Client', '07700 900123', 'alex@example.invalid',
+                            'Airport arrival', 'Heathrow Terminal 5', 51.47, -0.45,
+                            'Mayfair, London', 51.51, -0.15, '2026-12-15 10:00',
+                            'mercedes_s_class', 165.0, 33.0, 198.0,
+                            'EN_ROUTE', 'GA-CHF-01', 1, 1, '2026-12-13 10:00:00', '2026-12-13 10:00:00'
+                        )"""
+                    )
+                    conn.commit()
+
+                handler_cls = next(c for c in vars(server).values() if isinstance(c, type) and hasattr(c, "handle_live_action"))
+
+                def make_handler():
+                    h = handler_cls.__new__(handler_cls)
+                    h.headers = {}
+                    h.client_address = ("127.0.0.1", 0)
+                    h.send_json = Mock()
+                    return h
+
+                # 2. Without Meta API credentials: sends arrival email + returns 1-tap wa.me fallback URL
+                with patch.dict(os.environ, {"WHATSAPP_ACCESS_TOKEN": "", "WHATSAPP_PHONE_NUMBER_ID": ""}), \
+                     patch.object(server, "send_smtp_email", return_value=(True, "Delivered via Resend API")), \
+                     patch.object(server, "broadcast_event"):
+                    h1 = make_handler()
+                    h1.handle_live_action("BK-WA1", {"action": "ARRIVED"})
+                    r1 = h1.send_json.call_args.args[0]
+                    self.assertTrue(r1["success"])
+                    self.assertTrue(r1["arrival_email_sent"])
+                    self.assertFalse(r1["arrival_whatsapp_sent"])
+                    self.assertEqual(r1["arrival_whatsapp_status"], "fallback")
+                    self.assertTrue(r1["arrival_whatsapp_url"].startswith("https://wa.me/447700900123?text="))
+
+                # 3. With Meta Cloud API configured: sends BOTH WhatsApp template & email automatically and logs it
+                with db.get_connection() as conn:
+                    conn.execute("UPDATE bookings SET status='EN_ROUTE' WHERE id='BK-WA1'")
+                    conn.commit()
+
+                captured = {}
+                class _FakeWAResp:
+                    status = 200
+                    def __enter__(self): return self
+                    def __exit__(self, *a): return False
+                    def read(self): return json.dumps({"messages": [{"id": "wamid.HBgMNDQ3NzAwOTAwMTIz"}]}).encode("utf-8")
+
+                def fake_wa_open(req, timeout=15, context=None):
+                    captured["url"] = req.full_url
+                    captured["auth"] = req.get_header("Authorization")
+                    captured["body"] = json.loads(req.data.decode("utf-8"))
+                    return _FakeWAResp()
+
+                with patch.dict(os.environ, {
+                    "WHATSAPP_ACCESS_TOKEN": "EAAG_TEST_TOKEN",
+                    "WHATSAPP_PHONE_NUMBER_ID": "1234567890",
+                    "WHATSAPP_ARRIVAL_TEMPLATE": "chauffeur_arrived",
+                    "WHATSAPP_TEMPLATE_LANG": "en_GB",
+                    "WHATSAPP_SEND_MODE": "template",
+                }), \
+                     patch.object(urllib.request, "urlopen", side_effect=fake_wa_open), \
+                     patch.object(server, "send_smtp_email", return_value=(True, "Delivered via Resend API")), \
+                     patch.object(server, "broadcast_event"):
+                    h2 = make_handler()
+                    h2.handle_live_action("BK-WA1", {"action": "ARRIVED"})
+                    r2 = h2.send_json.call_args.args[0]
+                    self.assertTrue(r2["arrival_email_sent"])
+                    self.assertTrue(r2["arrival_whatsapp_sent"])
+                    self.assertEqual(r2["arrival_whatsapp_status"], "sent")
+                    self.assertEqual(r2["arrival_whatsapp_url"], "")
+                    self.assertEqual(captured["url"], "https://graph.facebook.com/v21.0/1234567890/messages")
+                    self.assertEqual(captured["auth"], "Bearer EAAG_TEST_TOKEN")
+                    self.assertEqual(captured["body"]["to"], "447700900123")
+                    self.assertEqual(captured["body"]["type"], "template")
+                    self.assertEqual(captured["body"]["template"]["name"], "chauffeur_arrived")
+                    self.assertEqual(len(captured["body"]["template"]["components"][0]["parameters"]), 6)
+
+                with db.get_connection() as conn:
+                    wa_log = conn.execute("SELECT * FROM sent_emails WHERE category='WHATSAPP' AND booking_id='BK-WA1'").fetchone()
+                    self.assertIsNotNone(wa_log)
+                    self.assertEqual(wa_log["status"], "DELIVERED")
+                    self.assertIn("wamid.HBgMNDQ3NzAwOTAwMTIz", wa_log["detail"])
+
+                # 4. When Meta API fails (HTTP 400): logs FAILED error detail AND returns 1-tap wa.me fallback URL
+                with db.get_connection() as conn:
+                    conn.execute("UPDATE bookings SET status='EN_ROUTE' WHERE id='BK-WA1'")
+                    conn.commit()
+                meta_err = urllib.error.HTTPError(
+                    "https://graph.facebook.com/v21.0/1234567890/messages", 400, "Bad Request",
+                    {}, io.BytesIO(b'{"error":{"message":"Template name does not exist","code":132001}}')
+                )
+                with patch.dict(os.environ, {
+                    "WHATSAPP_ACCESS_TOKEN": "EAAG_TEST_TOKEN",
+                    "WHATSAPP_PHONE_NUMBER_ID": "1234567890",
+                }), \
+                     patch.object(urllib.request, "urlopen", side_effect=meta_err), \
+                     patch.object(server, "send_smtp_email", return_value=(True, "Delivered via Resend API")), \
+                     patch.object(server, "broadcast_event"):
+                    h3 = make_handler()
+                    h3.handle_live_action("BK-WA1", {"action": "ARRIVED"})
+                    r3 = h3.send_json.call_args.args[0]
+                    self.assertFalse(r3["arrival_whatsapp_sent"])
+                    self.assertEqual(r3["arrival_whatsapp_status"], "failed")
+                    self.assertIn("Template name does not exist", r3["arrival_whatsapp_note"])
+                    self.assertTrue(r3["arrival_whatsapp_url"].startswith("https://wa.me/447700900123?text="))

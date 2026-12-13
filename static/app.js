@@ -1208,7 +1208,7 @@ function renderCdsDispatchTable(filtered) {
     const notifPrefsHtml = `
       <div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;font-size:11px;">
         <span style="padding:2px 7px;border-radius:4px;background:${b.send_booking_confirmation === 0 ? 'rgba(148,163,184,0.16);color:#94a3b8' : 'rgba(16,185,129,0.16);color:#6ee7b7'};">✉️ Confirmation email: ${b.send_booking_confirmation === 0 ? 'Off' : 'On'}</span>
-        <span style="padding:2px 7px;border-radius:4px;background:${b.send_arrival_notification === 0 ? 'rgba(148,163,184,0.16);color:#94a3b8' : 'rgba(56,189,248,0.16);color:#7dd3fc'};">📍 Arrival notification: ${b.send_arrival_notification === 0 ? 'Off' : 'On'}</span>
+        <span style="padding:2px 7px;border-radius:4px;background:${b.send_arrival_notification === 0 ? 'rgba(148,163,184,0.16);color:#94a3b8' : 'rgba(56,189,248,0.16);color:#7dd3fc'};">📍 Arrival (Email &amp; WhatsApp): ${b.send_arrival_notification === 0 ? 'Off' : 'On'}</span>
       </div>
     `;
 
@@ -3671,11 +3671,14 @@ function renderOutboxTable() {
     }
     const catUpper = String(c.category || c.channel || '').toUpperCase();
     const isInvoice = catUpper === 'INVOICE';
+    const isWhatsApp = catUpper === 'WHATSAPP';
     const isArrival = catUpper === 'ARRIVAL';
     const isAllocation = catUpper === 'ALLOCATION';
     const isDisregard = catUpper === 'DISREGARD';
     const typeBadge = isInvoice
       ? '<span style="background:rgba(201,184,148,0.18);border:1px solid var(--gold-accent);color:var(--gold-accent);font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">INVOICE</span>'
+      : isWhatsApp
+        ? '<span style="background:rgba(37,211,102,0.18);border:1px solid rgba(37,211,102,0.55);color:#4ade80;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">WHATSAPP</span>'
       : isArrival
         ? '<span style="background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#34d399;font-size:10px;font-weight:700;padding:2px 6px;border-radius:4px;">ARRIVAL</span>'
         : isAllocation
