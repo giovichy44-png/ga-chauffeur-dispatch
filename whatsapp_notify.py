@@ -38,6 +38,8 @@ def normalize_whatsapp_phone(raw_phone, default_country="44"):
         digits = digits[2:]
     elif not has_plus and digits.startswith("0"):
         digits = str(default_country or "44") + digits[1:]
+    elif not has_plus and len(digits) == 10 and digits.startswith("7"):
+        digits = str(default_country or "44") + digits
     if digits.startswith("440") and len(digits) >= 12:
         digits = "44" + digits[3:]
     if not (8 <= len(digits) <= 15):

@@ -1588,14 +1588,21 @@
 
       const markup = activeJobs.map(b => {
         const cleanPhone = (b.customer_phone || '').replace(/[^0-9+]/g, '');
-        const waDigits = cleanPhone.startsWith('00') ? cleanPhone.slice(2) : (cleanPhone.startsWith('0') ? '44' + cleanPhone.slice(1) : cleanPhone.replace(/^\+/, ''));
+        const rawDigits = cleanPhone.replace(/[^0-9]/g, '');
+        const waDigits = rawDigits.startsWith('00')
+          ? rawDigits.slice(2)
+          : (rawDigits.startsWith('0')
+              ? '44' + rawDigits.slice(1)
+              : (!cleanPhone.startsWith('+') && rawDigits.length === 10 && rawDigits.startsWith('7')
+                  ? '44' + rawDigits
+                  : rawDigits));
         const driverFirst = ((DriverApp.chauffeur && DriverApp.chauffeur.name) || 'Your chauffeur').split(' ')[0];
         const driverMob = (DriverApp.chauffeur && DriverApp.chauffeur.phone) || '+44 7886 622082';
         const waArrivalMsg = b.status === 'ARRIVED'
           ? `Dear ${b.customer_name || 'Passenger'},\n\nYour GA Chauffeur has arrived for booking ${b.confirmation_code}.\nPickup: ${b.pickup_address || ''}\nChauffeur: ${driverFirst}\nVehicle: ${b.vehicle_model || ''}${b.license_plate ? ' (' + b.license_plate + ')' : ''}\nChauffeur mobile: ${driverMob}\n\nPlease contact us should you require any further assistance.`
-          : '';
+          : `Dear ${b.customer_name || 'Passenger'},\n\nThis is ${driverFirst}, your GA Chauffeur for booking ${b.confirmation_code} (${b.vehicle_model || ''}${b.license_plate ? ' · ' + b.license_plate : ''}).\nPickup: ${b.pickup_address || ''}\n\nPlease let me know if you need anything.`;
         const waHref = waDigits.length >= 8
-          ? `https://wa.me/${waDigits}${waArrivalMsg ? '?text=' + encodeURIComponent(waArrivalMsg) : ''}`
+          ? `https://wa.me/${waDigits}?text=${encodeURIComponent(waArrivalMsg)}`
           : '';
         const next = b.status === 'ON_BOARD'
           ? (driverStops(b.stops).length || b.hours_booked > 2 || b.service_type === 'Open hours chauffeur service' ? ['NEXT_STOP', 'Next stop'] : ['DROPPED_OFF', 'Passenger dropped off'])
@@ -1659,6 +1666,12 @@
             <div>
               <div class="action-grid">
                 ${btnsHtml}
+              </div>
+              <div style="margin-top:10px;">
+                <button type="button" onclick="openJobWhatsAppAction('${esc(b.id)}')" style="width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:12px 14px;border-radius:10px;border:1px solid #25D366;background:${b.status === 'ARRIVED' ? '#25D366' : 'rgba(37,211,102,0.16)'};color:${b.status === 'ARRIVED' ? '#072112' : '#4ade80'};font-weight:800;font-size:14px;cursor:pointer;">
+                  <span>💬</span>
+                  <span>${b.status === 'ARRIVED' ? 'Send WhatsApp Arrival Notification' : (waHref ? 'Notify Passenger on WhatsApp' : 'WhatsApp Passenger (Enter Mobile)')}</span>
+                </button>
               </div>
               <div style="margin-top:10px;padding:10px 12px;background:rgba(201,184,148,0.08);border:1px solid rgba(201,184,148,0.3);border-radius:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
                 <div style="font-size:12.5px;color:#edf0ea;">
@@ -1875,6 +1888,37 @@
     function closeDriverWhatsAppModal() {
       const modal = document.getElementById('wa-arrival-fallback-modal');
       if (modal) modal.style.display = 'none';
+    }
+
+    function openJobWhatsAppAction(bookingId) {
+      const b = DriverApp.jobs.find(j => j.id === bookingId);
+      if (!b) return;
+      let rawPhone = String(b.customer_phone || '').trim();
+      if (!rawPhone) {
+        const entered = prompt('No mobile number saved on this booking. Enter passenger mobile number for WhatsApp (e.g. 07... or +44...):', '');
+        if (!entered || !entered.trim()) return;
+        rawPhone = entered.trim();
+      }
+      const clean = rawPhone.replace(/[^0-9+]/g, '');
+      const digitsOnly = clean.replace(/[^0-9]/g, '');
+      const waDigits = digitsOnly.startsWith('00')
+        ? digitsOnly.slice(2)
+        : (digitsOnly.startsWith('0')
+            ? '44' + digitsOnly.slice(1)
+            : (!clean.startsWith('+') && digitsOnly.length === 10 && digitsOnly.startsWith('7')
+                ? '44' + digitsOnly
+                : digitsOnly));
+      if (waDigits.length < 8) {
+        alert('Please enter a valid mobile number for WhatsApp.');
+        return;
+      }
+      const driverFirst = ((DriverApp.chauffeur && DriverApp.chauffeur.name) || 'Your chauffeur').split(' ')[0];
+      const driverMob = (DriverApp.chauffeur && DriverApp.chauffeur.phone) || '+44 7886 622082';
+      const msg = b.status === 'ARRIVED'
+        ? `Dear ${b.customer_name || 'Passenger'},\n\nYour GA Chauffeur has arrived for booking ${b.confirmation_code}.\nPickup: ${b.pickup_address || ''}\nChauffeur: ${driverFirst}\nVehicle: ${b.vehicle_model || ''}${b.license_plate ? ' (' + b.license_plate + ')' : ''}\nChauffeur mobile: ${driverMob}\n\nPlease contact us should you require any further assistance.`
+        : `Dear ${b.customer_name || 'Passenger'},\n\nThis is ${driverFirst}, your GA Chauffeur for booking ${b.confirmation_code} (${b.vehicle_model || ''}${b.license_plate ? ' · ' + b.license_plate : ''}).\nPickup: ${b.pickup_address || ''}\n\nPlease let me know if you need anything.`;
+      const waUrl = `https://wa.me/${waDigits}?text=${encodeURIComponent(msg)}`;
+      openDriverWhatsAppModal(waUrl, rawPhone, '', msg);
     }
 
     async function triggerDriverStage(bookingId, action, labelText) {
