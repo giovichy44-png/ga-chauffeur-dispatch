@@ -567,6 +567,55 @@ def haversine_miles(lat1, lng1, lat2, lng2):
     return round(2 * r * math.asin(min(1.0, math.sqrt(a))), 2)
 
 
+LIVE_ETA_CACHE = {}
+LIVE_ETA_LOCK = threading.Lock()
+
+
+def get_google_live_traffic_eta(chauffeur_id, booking_id, target_kind, origin_lat, origin_lng, dest_lat, dest_lng):
+    """Fetch exact Google Maps live-traffic (eta_minutes, road_miles, source), cached 60s per moving vehicle."""
+    now_t = time.time()
+    cache_key = (str(chauffeur_id or ""), str(booking_id or ""), str(target_kind or ""))
+    with LIVE_ETA_LOCK:
+        entry = LIVE_ETA_CACHE.get(cache_key)
+        if entry:
+            age = now_t - entry["ts"]
+            moved = haversine_miles(origin_lat, origin_lng, entry["olat"], entry["olng"]) or 0.0
+            if age < 60.0 and moved < 0.45:
+                return entry["minutes"], entry["miles"], entry["source"]
+
+    api_key = os.environ.get("GOOGLE_MAPS_SERVER_KEY", "").strip()
+    mins, miles, source = None, None, "distance_estimate"
+    if api_key:
+        try:
+            g_mins, g_miles = quote_service.zone.traffic_route_metrics(
+                (origin_lat, origin_lng), (dest_lat, dest_lng), api_key
+            )
+            if g_mins is not None and g_mins >= 0:
+                mins = max(1, int(round(g_mins)))
+                miles = round(g_miles, 1) if g_miles is not None else None
+                source = "google_live_traffic"
+        except Exception:
+            pass
+
+    if mins is None:
+        crow_mi = haversine_miles(origin_lat, origin_lng, dest_lat, dest_lng)
+        if crow_mi is not None:
+            miles = round(crow_mi * 1.32, 1)
+            mins = max(1, int(round(miles * 3.4)))  # conservative London fallback when API unavailable
+
+    if mins is not None:
+        with LIVE_ETA_LOCK:
+            LIVE_ETA_CACHE[cache_key] = {
+                "ts": now_t, "olat": origin_lat, "olng": origin_lng,
+                "minutes": mins, "miles": miles, "source": source,
+            }
+            if len(LIVE_ETA_CACHE) > 200:
+                oldest = sorted(LIVE_ETA_CACHE.items(), key=lambda kv: kv[1]["ts"])[:50]
+                for k, _ in oldest:
+                    LIVE_ETA_CACHE.pop(k, None)
+    return mins, miles, source
+
+
 def compute_live_locations(conn, now_london=None):
     if now_london is None:
         now_london = datetime.now(ZoneInfo("Europe/London")).replace(tzinfo=None)
@@ -597,15 +646,33 @@ def compute_live_locations(conn, now_london=None):
         item = dict(row)
         item["distance_to_pickup_mi"] = None
         item["eta_minutes_to_pickup"] = None
+        item["eta_minutes"] = None
+        item["eta_distance_mi"] = None
+        item["eta_arrival_time"] = None
+        item["eta_target"] = None
         item["delay_minutes"] = 0
         item["eta_source"] = "distance_estimate"
-        if item.get("location_live") and item.get("job_status") in ("ASSIGNED", "ACCEPTED", "EN_ROUTE") and item.get("latitude") is not None and item.get("pickup_lat") is not None:
-            crow_mi = haversine_miles(item["latitude"], item["longitude"], item["pickup_lat"], item["pickup_lng"])
-            if crow_mi is not None:
-                road_mi = round(crow_mi * 1.32, 2)
-                eta_min = max(1, int(round(road_mi * 2.6)))  # ~23 mph London/arterial avg
-                item["distance_to_pickup_mi"] = road_mi
-                item["eta_minutes_to_pickup"] = eta_min
+        status = item.get("job_status")
+        if item.get("location_live") and item.get("latitude") is not None and item.get("longitude") is not None:
+            target_kind, t_lat, t_lng = None, None, None
+            if status in ("ASSIGNED", "ACCEPTED", "EN_ROUTE") and item.get("pickup_lat") is not None and item.get("pickup_lng") is not None:
+                target_kind, t_lat, t_lng = "pickup", item["pickup_lat"], item["pickup_lng"]
+            elif status in ("ARRIVED", "ON_BOARD", "NEXT_STOP") and item.get("dropoff_lat") is not None and item.get("dropoff_lng") is not None:
+                target_kind, t_lat, t_lng = "destination", item["dropoff_lat"], item["dropoff_lng"]
+            if target_kind:
+                eta_min, road_mi, src = get_google_live_traffic_eta(
+                    item["id"], item.get("journey_id"), target_kind,
+                    item["latitude"], item["longitude"], t_lat, t_lng,
+                )
+                if eta_min is not None:
+                    item["eta_minutes"] = eta_min
+                    item["eta_distance_mi"] = road_mi
+                    item["eta_target"] = target_kind
+                    item["eta_source"] = src
+                    item["eta_arrival_time"] = (now_london + timedelta(minutes=eta_min)).strftime("%H:%M")
+                    if target_kind == "pickup":
+                        item["distance_to_pickup_mi"] = road_mi
+                        item["eta_minutes_to_pickup"] = eta_min
         out.append(item)
     return out
 
@@ -1591,7 +1658,9 @@ def calculate_fare(vehicle_class, service_type=None, pickup="", dropoff="", hour
             "southampton", "newcastle", "leeds", "liverpool", "east midlands", "exeter",
             "bournemouth", "norwich", "aberdeen", "belfast", "southend", "oxford",
         )
-        is_regional_airport = any(kw in text for kw in regional_airport_kws)
+        is_regional_airport = any(kw in text for kw in regional_airport_kws) and any(
+            akw in text for akw in ("airport", "terminal", "aviation", "fbo", "aerodrome")
+        )
         is_heathrow_or_lcy = (
             not is_regional_airport
             and (
@@ -5764,7 +5833,7 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             parking_fee = verified_quote["parking_fee"]
             dropoff_fee = verified_quote["dropoff_fee"]
             congestion_charge = verified_quote["congestion_charge"]
-            if (payload.get("source") == "DISPATCH_PORTAL" or self.current_dispatch_user() is not None) and "include_congestion" in payload:
+            if (payload.get("source") == "DISPATCH_PORTAL" or resolve_auth_user(self.headers) is not None) and "include_congestion" in payload:
                 congestion_charge = 18.0 if bool(payload.get("include_congestion")) else 0.0
             vat_amount = verified_quote["vat_amount"] if include_vat else 0.0
             subtotal = round(net_fare + parking_fee + dropoff_fee + congestion_charge, 2)
@@ -7529,7 +7598,7 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
         if not isinstance(payload, dict):
             self.send_json({"error": "Invalid attachment payload."}, 400)
             return
-        actor = self.current_dispatch_user()
+        actor = resolve_auth_user(self.headers)
         actor_label = actor.get("display_name") or actor.get("username") if isinstance(actor, dict) else "Dispatch"
         with db.get_connection() as conn:
             real_id = resolve_booking_id(conn, booking_id)

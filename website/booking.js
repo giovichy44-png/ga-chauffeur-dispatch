@@ -801,12 +801,27 @@
         if(requestId!==routeRequestId || window.GAServerQuote.key(spec)!==window.GAServerQuote.key(quoteSpec()))return;
         verifiedQuote=q;verifiedKey=window.GAServerQuote.key(spec);
         journeyDistanceMiles=q.distance_miles;journeyDurationMinutes=Math.round(q.duration_minutes);
-        if(gMap && q.path && q.path.length){
+        if(q.path && q.path.length){
           const path=q.path.map(([lng,lat])=>({lat:Number(lat),lng:Number(lng)})).filter(pt=>isValidUkCoord(pt.lat,pt.lng));
           if(path.length){
-            drawBookingRoute(path);
-            const bounds=new google.maps.LatLngBounds();path.forEach(p=>bounds.extend(p));
-            updatePins(q.pickup_location,q.dropoff_location,bounds,q.stop_locations||[],stops.values());gMap.fitBounds(bounds,40);
+            if(gMap){
+              drawBookingRoute(path);
+              const bounds=new google.maps.LatLngBounds();path.forEach(p=>bounds.extend(p));
+              updatePins(q.pickup_location,q.dropoff_location,bounds,q.stop_locations||[],stops.values());
+              gMap.fitBounds(bounds,50);
+              setTimeout(() => { if (gMap) gMap.fitBounds(bounds, 50); }, 250);
+            } else if (leafletMap && window.L) {
+              if (window.leafletRouteLayer) leafletMap.removeLayer(window.leafletRouteLayer);
+              const group = L.featureGroup();
+              L.polyline(path.map(p => [p.lat, p.lng]), { color: '#1768ff', weight: 5, opacity: 0.95 }).addTo(group);
+              if (q.pickup_location) L.marker([q.pickup_location.lat, q.pickup_location.lng]).bindTooltip('A · Pickup').addTo(group);
+              (q.stop_locations || []).forEach((sLoc, i) => {
+                if (sLoc) L.marker([sLoc.lat, sLoc.lng]).bindTooltip(`Stop ${i + 1}`).addTo(group);
+              });
+              if (q.dropoff_location) L.marker([q.dropoff_location.lat, q.dropoff_location.lng]).bindTooltip('B · Drop-off').addTo(group);
+              window.leafletRouteLayer = group.addTo(leafletMap);
+              leafletMap.fitBounds(group.getBounds(), { padding: [36, 36] });
+            }
           }
         }
         if(distEl)distEl.textContent=q.as_directed?'As directed':q.distance_miles.toFixed(1)+' miles';
@@ -1536,7 +1551,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(18000)
+        signal: AbortSignal.timeout(30000)
       });
 
       if (isCorp || isOpen) {
@@ -1616,6 +1631,10 @@
       status.style.color = '#9b2c2c';
       status.style.lineHeight = '1.6';
       if (isOpen) { status.textContent = dispatchError; return; }
+      if (isCorp) {
+        status.innerHTML = `${String(dispatchError).replace(/[<>&]/g, '')} Please retry or contact GA Chauffeurs: <a href="tel:+447886622082" style="font-weight:700;color:#9b2c2c;text-decoration:underline;">+44 7886 622082</a> | <a href="mailto:enquiries@gachauffeurs.co.uk" style="font-weight:700;color:#9b2c2c;text-decoration:underline;">enquiries@gachauffeurs.co.uk</a>`;
+        return;
+      }
       if (wallet) { status.textContent = 'Wallet authorisation could not be verified. Please try again or pay by card.'; return; }
       status.innerHTML = `We couldn't authorize your credit card right now. Kindly use a different one or get in touch with GA Chauffeurs: <a href="tel:+447886622082" style="font-weight:700;color:#9b2c2c;text-decoration:underline;">+44 7886 622082</a> | <a href="mailto:enquiries@gachauffeurs.co.uk" style="font-weight:700;color:#9b2c2c;text-decoration:underline;">enquiries@gachauffeurs.co.uk</a>`;
       return;

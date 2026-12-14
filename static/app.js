@@ -4888,6 +4888,22 @@ async function openLiveTracking() {
     }
   }
 
+  function formatLiveEtaText(chauffeur) {
+    if (!chauffeur) return '';
+    const mins = chauffeur.eta_minutes != null ? chauffeur.eta_minutes : chauffeur.eta_minutes_to_pickup;
+    const dist = chauffeur.eta_distance_mi != null ? chauffeur.eta_distance_mi : chauffeur.distance_to_pickup_mi;
+    if (mins == null && dist == null) return '';
+    const targetLabel = chauffeur.eta_target === 'destination' ? 'to destination' : 'to pickup';
+    const parts = [];
+    if (dist != null) parts.push(`${Number(dist).toFixed(1)} mi ${targetLabel}`);
+    if (mins != null) {
+      const arrivalClock = chauffeur.eta_arrival_time ? ` · ETA ${chauffeur.eta_arrival_time}` : '';
+      const srcTag = chauffeur.eta_source === 'google_live_traffic' ? ' · Live Google Traffic' : ' · Est.';
+      parts.push(`${mins} min${arrivalClock}${srcTag}`);
+    }
+    return parts.join(' · ');
+  }
+
   function focusVehicle(chauffeur, { syncJob = true } = {}) {
     if (!chauffeur) return;
     App.highlightedChauffeurId = chauffeur.id;
@@ -4901,8 +4917,7 @@ async function openLiveTracking() {
       tag,
       chauffeur.journey_reference,
       chauffeur.customer_name,
-      chauffeur.distance_to_pickup_mi != null ? `${chauffeur.distance_to_pickup_mi} mi to pickup` : '',
-      chauffeur.eta_minutes_to_pickup != null ? `Approx. ${chauffeur.eta_minutes_to_pickup} min (not live traffic)` : ''
+      formatLiveEtaText(chauffeur)
     ].filter(Boolean);
     if (infoBits.length) routeStatus.textContent = infoBits.join(' · ');
     if (syncJob && chauffeur.journey_id) {
@@ -5104,7 +5119,7 @@ async function openLiveTracking() {
         const direction = heading == null ? '' : ['N','NE','E','SE','S','SW','W','NW'][Math.round(heading / 45) % 8];
         row.append(button, ' ' + [
           chauffeur.journey_reference, chauffeur.customer_name,
-          chauffeur.distance_to_pickup_mi != null && chauffeur.job_status === 'EN_ROUTE' ? `${chauffeur.distance_to_pickup_mi} mi · Approx. ${chauffeur.eta_minutes_to_pickup}m (not live traffic)` : '',
+          formatLiveEtaText(chauffeur),
           streets.get(chauffeur.id)?.road, direction && 'Heading ' + direction,
           chauffeur.updated_at == null ? 'Waiting for driver GPS' : (chauffeur.location_live ? 'Updated ' : 'Last seen ') + new Date(chauffeur.updated_at * 1000).toLocaleTimeString('en-GB')
         ].filter(Boolean).join(' · '));

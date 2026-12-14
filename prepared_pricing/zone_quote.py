@@ -105,20 +105,39 @@ def geocode(address,key):
         raise QuoteUnavailable('Google Geocoding status: '+status)
     return address_location(address, data.get('results', []))
 
-def traffic_minutes(origin, destination, key):
+def traffic_route_metrics(origin, destination, key):
+    """Return exact live-traffic (minutes, miles) from Google Routes API v2."""
     def waypoint(point):
         lat, lng = point
-        return {"location": {"latLng": {"latitude": lat, "longitude": lng}}}
-    body = {"origin": waypoint(origin), "destination": waypoint(destination),
-            "travelMode": "DRIVE", "routingPreference": "TRAFFIC_AWARE"}
+        return {"location": {"latLng": {"latitude": float(lat), "longitude": float(lng)}}}
+    body = {
+        "origin": waypoint(origin),
+        "destination": waypoint(destination),
+        "travelMode": "DRIVE",
+        "routingPreference": "TRAFFIC_AWARE",
+    }
     request = urllib.request.Request(
         "https://routes.googleapis.com/directions/v2:computeRoutes",
         data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "X-Goog-Api-Key": key,
-                 "X-Goog-FieldMask": "routes.duration"})
+        headers={
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": key,
+            "X-Goog-FieldMask": "routes.duration,routes.distanceMeters",
+        },
+    )
     with urllib.request.urlopen(request, timeout=8) as response:
         routes = json.load(response).get("routes", [])
-    return float(routes[0]["duration"].rstrip("s")) / 60 if routes else None
+    if not routes:
+        return None, None
+    r = routes[0]
+    mins = float(str(r.get("duration") or "0s").rstrip("s")) / 60.0
+    miles = float(r.get("distanceMeters") or 0) / 1609.344
+    return mins, miles
+
+
+def traffic_minutes(origin, destination, key):
+    mins, _ = traffic_route_metrics(origin, destination, key)
+    return mins
 
 
 def driving_route(pickup,dropoff,key,*,stops=(),tracking=False):
