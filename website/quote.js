@@ -75,7 +75,7 @@ if (typeof document !== 'undefined') (() => {
         link.href='/book/?'+new URLSearchParams({pickup:spec.pickup,destination:spec.dropoff,vehicle:vehicle==='s'?'Mercedes-Benz S-Class':vehicle==='v'?'Mercedes-Benz V-Class':'Range Rover Autobiography Long Wheelbase'});result.append(link);
         void window.GAJourney?.route();return;
       }
-    }catch(error){if(revision===quoteRevision){result.replaceChildren();line(error.message);}return;}
+    }catch(error){if(revision===quoteRevision){result.replaceChildren();line(window.GAServerQuote?.sanitizeError?window.GAServerQuote.sanitizeError(error.message):'We couldn\u2019t verify that route automatically right now. Please check your addresses or call +44 7886 622082.');}return;}
     let tariff;
     try { tariff=calculateTariff(vehicle,service.value,Number(hours.value)); }
     catch(error) { line(error.message); return; }

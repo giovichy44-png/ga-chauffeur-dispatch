@@ -100,7 +100,19 @@
         render([...local,...items.filter(i=>!local.some(l=>norm(l.name)===norm(i.name)))].slice(0,8));
       }catch{
         if(token!==revision)return;
-        if(!local.length){list.hidden=false;list.textContent='Address suggestions are unavailable. Enter the full address including house number and postcode.';}
+        try{
+          const resp=await fetch('/api/suggestions?'+new URLSearchParams({q}),{cache:'no-store'});
+          const data=await resp.json();
+          if(token!==revision)return;
+          const items=(data.suggestions||[]).map(s=>({
+            name:s.full_address||[s.title,s.subtitle].filter(Boolean).join(', '),
+            lat:s.lat,lng:s.lng
+          })).filter(i=>i.name);
+          const merged=[...local,...items.filter(i=>!local.some(l=>norm(l.name)===norm(i.name)))].slice(0,8);
+          if(merged.length){render(merged);return;}
+        }catch{}
+        if(token!==revision)return;
+        if(!local.length)list.hidden=true;
       }
     }
     input.addEventListener('input',()=>{

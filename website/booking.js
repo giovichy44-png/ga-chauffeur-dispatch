@@ -30,17 +30,28 @@
   quoteNotice.append(quoteReason, quoteAction);
   form.prepend(quoteNotice);
 
+  function cleanQuoteMessage(message) {
+    const raw = String(message || '').trim();
+    if (!raw) return '';
+    if (window.GAServerQuote?.sanitizeError) return window.GAServerQuote.sanitizeError(raw);
+    if (/google|geocod|geofenc|request_denied|over_query|over_daily|invalid_request|unknown_error|permission_denied|http status|api key/i.test(raw)) {
+      return 'We couldn\u2019t verify that route automatically right now. Please check your addresses or call +44 7886 622082.';
+    }
+    return raw;
+  }
+
   function showQuoteProblem(message) {
-    routeError = message;
-    quoteNotice.hidden = !message;
-    quoteReason.textContent = message;
-    if (!message) return;
-    const stop = message.match(/^Stop ([0-9]+):/i);
-    const target = /^Collection point:/i.test(message) ? '#booking-pickup'
-      : /^Destination:/i.test(message) ? '#booking-destination'
-      : /hours|duration/i.test(message) ? '#booking-duration select'
+    const clean = cleanQuoteMessage(message);
+    routeError = clean;
+    quoteNotice.hidden = !clean;
+    quoteReason.textContent = clean;
+    if (!clean) return;
+    const stop = clean.match(/^Stop ([0-9]+):/i);
+    const target = /^Collection point:/i.test(clean) ? '#booking-pickup'
+      : /^Destination:/i.test(clean) ? '#booking-destination'
+      : /hours|duration/i.test(clean) ? '#booking-duration select'
       : null;
-    const editable = Boolean(stop || target || /address|choose|no driving route|complete road route/i.test(message));
+    const editable = Boolean(stop || target || /address|choose|no driving route|complete road route/i.test(clean));
     quoteAction.textContent = editable ? 'Edit journey details' : 'Retry quote';
     quoteAction.onclick = async () => {
       if (!editable) {
@@ -1042,8 +1053,15 @@
           }
         }catch(e){
           if(window.GAServerQuote.key(quoteSpec())===key){
-            el.textContent=e.message;
-            if(bdEl)bdEl.innerHTML='<span style="color:#b91c1c;">'+String(e.message||'Quote unavailable')+'</span>';
+            const safeMsg = cleanQuoteMessage(e.message) || 'Quote unavailable';
+            el.textContent='—';
+            if(bdEl){
+              bdEl.replaceChildren();
+              const span=document.createElement('span');
+              span.style.color='#64748b';
+              span.textContent=safeMsg;
+              bdEl.append(span);
+            }
           }
         }
       });

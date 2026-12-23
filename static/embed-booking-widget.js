@@ -602,7 +602,11 @@
       if (btnSubmit) btnSubmit.textContent = `Pre-Authorise £${q.total_fare.toFixed(2)} & Confirm Booking ↗`;
     } catch (e) {
       const totalEl=document.getElementById('ga-price-total'),subEl=document.getElementById('ga-price-breakdown');
-      if(totalEl)totalEl.textContent='—';if(subEl)subEl.textContent=e.message||'Quote unavailable';
+      const rawMsg = String(e.message || '').trim();
+      const safeMsg = (!rawMsg || /google|geocod|geofenc|request_denied|over_query|over_daily|invalid_request|unknown_error|permission_denied|http status|api key/i.test(rawMsg))
+        ? 'Please check your addresses or call +44 7886 622082'
+        : rawMsg;
+      if(totalEl)totalEl.textContent='—';if(subEl)subEl.textContent=safeMsg;
 
     }
   }

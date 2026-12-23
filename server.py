@@ -58,6 +58,21 @@ import flight_monitor
 import whatsapp_notify
 from prepared_pricing.zone_quote import QuoteUnavailable
 
+_INTERNAL_QUOTE_ERR_RE = re.compile(
+    r"google|geocod|geofenc|request_denied|over_query|over_daily|invalid_request|unknown_error|permission_denied|http status|api key|signing secret|traceback|urlopen",
+    re.I,
+)
+_PUBLIC_QUOTE_FALLBACK_MSG = "We couldn't verify your route automatically right now. Please check your addresses or call +44 7886 622082."
+NOMINATIM_SUGGESTIONS_CACHE = {}
+
+
+def _public_quote_error(error):
+    text = str(error or "").strip()
+    if not text or _INTERNAL_QUOTE_ERR_RE.search(text):
+        print(f"[quote] Sanitized internal quote error: {text[:200]}", file=sys.stderr, flush=True)
+        return _PUBLIC_QUOTE_FALLBACK_MSG
+    return text
+
 PORT = 8080
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 WEBSITE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "website")
@@ -4080,10 +4095,10 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                 result = quote_service.issue({key:values[0] for key,values in query.items()}, normalize_vehicle_tier, calculate_fare, self.client_address[0])
                 self.send_json(result)
             except QuoteUnavailable as error:
-                self.send_json({"error": str(error)}, 422)
+                self.send_json({"error": _public_quote_error(error)}, 422)
             except Exception as error:
                 print(f"Route quote failure: {type(error).__name__}", file=sys.stderr, flush=True)
-                self.send_json({"error": "The route service is temporarily unavailable. Try again in a moment."}, 503)
+                self.send_json({"error": _PUBLIC_QUOTE_FALLBACK_MSG}, 503)
             return
 
         if path == "/api/quote":
@@ -4096,8 +4111,8 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     q=quote_service.issue(data,normalize_vehicle_tier,calculate_fare,self.client_address[0])
                     q.update(net_fare=q['base_fare'],subtotal=round(q['total_fare']-q['vat_amount'],2),has_parking=q['parking_fee']>0,has_congestion=q['congestion_charge']>0)
                     self.send_json(q)
-                except QuoteUnavailable as error:self.send_json({"error":str(error)},422)
-                except Exception:self.send_json({"error":"Verified quote unavailable"},503)
+                except QuoteUnavailable as error:self.send_json({"error":_public_quote_error(error)},422)
+                except Exception:self.send_json({"error":_PUBLIC_QUOTE_FALLBACK_MSG},503)
                 return
             vehicle = query.get("vehicle", ["mercedes_s_class"])[0]
             service_type = query.get("service_type", [None])[0]
@@ -4179,6 +4194,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     pass
 
             # 2. Query Google Places API (New) v1 for live UK street addresses, hotels, postcodes & landmarks
+            google_places_ok = False
             if len(q_raw) >= 2 and len(matched) < 12:
                 try:
                     p_body = json.dumps({
@@ -4198,6 +4214,7 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                     )
                     with urllib.request.urlopen(p_req, timeout=4, context=_get_ssl_context()) as p_resp:
                         p_data = json.loads(p_resp.read(65536))
+                    google_places_ok = True
                     for sug in (p_data.get("suggestions") or [])[:8]:
                         pred = sug.get("placePrediction") or {}
                         if not pred:
@@ -4219,6 +4236,77 @@ class DispatchRequestHandler(SimpleHTTPRequestHandler):
                                 "place_id": place_id,
                                 "category": cat
                             })
+                except Exception:
+                    pass
+
+            # 3. Fallback UK address suggestions via OpenStreetMap Nominatim when Google Places is unavailable
+            if not google_places_ok and len(q_raw) >= 3 and len(matched) < 6:
+                try:
+                    nom_key = q_raw.casefold()
+                    cached_nom = NOMINATIM_SUGGESTIONS_CACHE.get(nom_key)
+                    if cached_nom and cached_nom[0] > time.time():
+                        nom_items = cached_nom[1]
+                    else:
+                        nom_url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode({
+                            "q": q_raw,
+                            "format": "jsonv2",
+                            "countrycodes": "gb",
+                            "limit": "6",
+                            "addressdetails": "1",
+                        })
+                        nom_req = urllib.request.Request(
+                            nom_url,
+                            headers={
+                                "User-Agent": "GAChauffeurs-Dispatch/1.0 (+https://gachauffeurs.co.uk)",
+                                "Accept": "application/json",
+                            },
+                        )
+                        with urllib.request.urlopen(nom_req, timeout=4, context=_get_ssl_context()) as nom_resp:
+                            nom_items = json.loads(nom_resp.read(131072))
+                        if isinstance(nom_items, list):
+                            if len(NOMINATIM_SUGGESTIONS_CACHE) >= 200:
+                                NOMINATIM_SUGGESTIONS_CACHE.clear()
+                            NOMINATIM_SUGGESTIONS_CACHE[nom_key] = (time.time() + 900, nom_items)
+                        else:
+                            nom_items = []
+                    for item in nom_items[:6]:
+                        disp = str(item.get("display_name") or "").strip()
+                        if not disp:
+                            continue
+                        addr = item.get("address") or {}
+                        road = " ".join(p for p in [addr.get("house_number"), addr.get("road")] if p).strip()
+                        name = str(item.get("name") or "").strip()
+                        city = addr.get("city") or addr.get("town") or addr.get("village") or addr.get("suburb") or addr.get("county") or ""
+                        pc = addr.get("postcode") or ""
+                        parts = []
+                        if name and name.lower() != road.lower():
+                            parts.append(name)
+                        if road:
+                            parts.append(road)
+                        if city and city.lower() not in " ".join(parts).lower():
+                            parts.append(city)
+                        if pc and pc.lower() not in " ".join(parts).lower():
+                            parts.append(pc)
+                        full_addr = ", ".join(parts) if parts else disp
+                        title_txt = parts[0] if parts else disp.split(",")[0].strip()
+                        sub_txt = ", ".join(parts[1:]) if len(parts) > 1 else disp
+                        low_full = full_addr.lower()
+                        cat = "airport" if ("airport" in low_full or "terminal" in low_full) else (
+                            "hotel" if ("hotel" in low_full or item.get("type") == "hotel") else "address"
+                        )
+                        if not any(m.get("full_address", "").casefold() == full_addr.casefold() for m in matched):
+                            entry = {
+                                "title": title_txt,
+                                "subtitle": sub_txt,
+                                "full_address": full_addr,
+                                "category": cat,
+                            }
+                            try:
+                                entry["lat"] = float(item["lat"])
+                                entry["lng"] = float(item["lon"])
+                            except (KeyError, TypeError, ValueError):
+                                pass
+                            matched.append(entry)
                 except Exception:
                     pass
 
@@ -5767,7 +5855,7 @@ h1{{margin:0 0 8px;font:600 24px/1.2 Georgia,serif;color:#fff}}
             try:
                 verified_quote = quote_service.accept(payload, normalize_vehicle_tier)
             except QuoteUnavailable as error:
-                self.send_json({"error": str(error)}, 409)
+                self.send_json({"error": _public_quote_error(error)}, 409)
                 return
 
         if verified_quote:
